@@ -1,31 +1,27 @@
 #!/usr/bin/env python3
 """Run curator-cpp pipelines on Ray: one Ray task per input file.
 
-Ray is used purely as the scheduler: each task shells out to the curator-cpp CLI
-for exactly one input file, so per-batch semantics (pandas dtype inference, column
-promotion, write rendering) stay identical to a single-machine run over that file.
-Strict upstream parity therefore requires the upstream pipeline to read with
-files_per_partition=1 (one file per partition = one batch per file).
+Thin wrapper over the curator_ray package with files_per_partition=1 (one file
+per batch — the strict-upstream-parity configuration). For grouping options
+(files_per_partition / blocksize) and executor configs, use `python3 -m
+curator_ray` (see tools/curator_ray/__main__.py).
 
 Usage:
     python3 tools/ray_driver.py \
         --curator-cpp build2/curator-cpp \
-        --input-dir /data/in --input-glob '*.jsonl' \
-        --output-dir /data/out \
+        --input-dir /data/in --input-glob '*.jsonl' --output-dir /data/out \
         -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
 
 Everything after `--` is the curator-cpp pipeline command; the driver injects
 `--input <file>` per task and captures stdout into the output directory (mirroring
 the input's relative path). Do not pass `--input` in the pipeline command.
 
-Exit code: 0 when every file succeeded; 1 otherwise (failed files are listed on
-stderr; outputs of failed files are removed).
+Exit code: 0 when every file succeeded; 1 otherwise.
 """
 import argparse
 import enum
 import glob
 import os
-import subprocess
 import sys
 import typing
 
@@ -42,22 +38,9 @@ if not hasattr(enum, "StrEnum"):  # Python 3.10 hosts running 3.11-targeted stac
 if not hasattr(typing, "Self"):
     typing.Self = typing.TypeVar("Self")
 
-import ray
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-
-@ray.remote(num_cpus=1)
-def process_file(cpp_path, pipeline_args, input_file, output_file):
-    """Run curator-cpp on one file; return (input_file, ok, stderr_tail)."""
-    os.makedirs(os.path.dirname(output_file), exist_ok=True)
-    cmd = [cpp_path, *pipeline_args, "--input", input_file]
-    with open(output_file, "wb") as out:
-        proc = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE)
-    if proc.returncode != 0:
-        try:
-            os.unlink(output_file)
-        except OSError:
-            pass
-    return input_file, proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-2000:]
+from curator_ray.executor import CuratorCppRayExecutor, ExecutionError  # noqa: E402
 
 
 def main():
@@ -85,31 +68,28 @@ def main():
     if not inputs:
         parser.error(f"no input files matched {args.input_glob!r} under {args.input_dir}")
 
-    # /dev/shm can be tiny on containers; keep the plasma store small and on disk.
-    work = os.path.join(args.output_dir, ".ray_driver_plasma")
-    os.makedirs(work, exist_ok=True)
-    ray.init(address=args.ray_address, include_dashboard=False, ignore_reinit_error=True,
-             object_store_memory=200_000_000, _plasma_directory=work)
-
-    futures = []
-    for path in inputs:
-        rel = os.path.relpath(path, args.input_dir)
-        output_file = os.path.join(args.output_dir, rel)
-        futures.append(process_file.remote(os.path.abspath(args.curator_cpp), pipeline_args,
-                                           path, output_file))
-    results = ray.get(futures)
-    ray.shutdown()
+    executor = CuratorCppRayExecutor(
+        cpp_path=args.curator_cpp,
+        pipeline_args=pipeline_args,
+        files_per_partition=1,
+        ray_address=args.ray_address,
+    )
+    # Per-file outputs mirroring the input layout: one partition == one file here,
+    # so rename part-NNNNN.jsonl back to the input's relative path.
     try:
-        os.rmdir(work)
-    except OSError:
-        pass
-
-    failures = [(name, err) for name, ok, err in results if not ok]
-    for name, err in failures:
-        sys.stderr.write(f"FAILED {name}\n{err}\n")
-    print(f"processed {len(results) - len(failures)}/{len(results)} files "
-          f"-> {args.output_dir}")
-    return 1 if failures else 0
+        executor.run(args.input_dir, args.output_dir)
+    except ExecutionError as error:
+        sys.exit(str(error))
+    import shutil
+    for index, path in enumerate(inputs):
+        rel = os.path.relpath(path, args.input_dir)
+        generated = os.path.join(args.output_dir, f"part-{index:05d}.jsonl")
+        target = os.path.join(args.output_dir, rel)
+        if generated != target:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.replace(generated, target)
+    print(f"processed {len(inputs)} files -> {args.output_dir}")
+    return 0
 
 
 if __name__ == "__main__":

@@ -31,22 +31,31 @@ PYTHONHASHSEED=42 python3 tests/score_filter_parity.py \
 
 ## 在 Ray 上运行（Ray 只做调度）
 
-`tools/ray_driver.py` 把 curator-cpp 挂到 Ray 上：每个输入文件提交一个 Ray task
-运行 curator-cpp 子进程，输出按输入相对路径镜像到输出目录。批语义与单机逐文件
-运行完全一致，因此严格对齐上游的条件是上游以 `files_per_partition=1` 读取
-（一个文件一个 batch）；已与本地 Ray（ray_data executor）做多文件逐字节 shadow
-run 验证一致。
+`tools/curator_ray/` 是对标上游 `nemo_curator/backends` 的 Ray 执行层：
+`partitioning.py` 复刻 `FilePartitioningStage` 分组语义（`files_per_partition`
+按路径序顺序切分 / `blocksize` 按大小贪心打包 / 默认一文件一分区，512MB 防护），
+`executor.py` 每个分区提交一个 Ray task 运行 curator-cpp 子进程（一组文件一次
+调用 = 一个 batch，与上游 `JsonlReaderStage` 批边界一致），并复刻
+`backends/utils.py` 的 executor 配置深合并与 env_vars 覆盖告警。批语义与单机
+一致，严格对齐上游的条件是上游使用相同的分组参数读取。
+
+CLI（`tools/ray_driver.py` 是 `files_per_partition=1` 的薄封装，输出镜像输入路径）：
 
 ```sh
-python3 tools/ray_driver.py \
+python3 -m curator_ray \
     --curator-cpp ./build/curator-cpp \
-    --input-dir /data/in --input-glob '*.jsonl' --output-dir /data/out \
-    --ray-address auto \
+    --input-dir /data/in --output-dir /data/out \
+    --files-per-partition 8 \
+    --executor-config executor.json --existing-executor-config base.json \
+    --ray-address auto --verbose \
     -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
 ```
 
-`--` 之后是 curator-cpp pipeline 命令（不要传 `--input`，由 driver 按文件注入）。
-失败文件会列出在 stderr 并以非零码退出。
+`--` 之后是 curator-cpp pipeline 命令（不要传 `--input`，由 executor 按分区注入）。
+失败分区列出在 stderr 并以非零码退出。
+
+已验证（本地 Ray，ray_data executor 对照）：20 文件 3000 行，`files_per_partition`
+= 1 与 = 3 两种分组下输出逐字节多重集一致；env 覆盖告警文案与上游逐字一致。
 ```
 
 ## 功能覆盖
