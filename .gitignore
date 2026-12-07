@@ -1,3 +1,6 @@
 # CMake build directories
 /build/
 /build2/
+
+__pycache__/
+*.pyc
