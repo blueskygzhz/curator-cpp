@@ -13,40 +13,45 @@
 
 namespace curator {
 
-namespace {
-
-bool is_ascii_space(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
-}  // namespace
-
 bool parse_python_int(const char* text, long long* out) {
-    const char* p = text;
-    while (is_ascii_space(*p)) {
-        ++p;
+    const std::string input(text);
+    std::size_t i = 0;
+    const auto peek = [&]() -> unsigned {
+        if (i >= input.size()) {
+            return 0;
+        }
+        std::size_t j = i;
+        return next_utf8_code_point(input, j);
+    };
+    const auto take = [&]() -> unsigned {
+        return i >= input.size() ? 0u : next_utf8_code_point(input, i);
+    };
+    // Python int() strips Unicode whitespace and accepts Unicode decimal digits.
+    while (i < input.size() && is_python_whitespace(peek())) {
+        take();
     }
     bool negative = false;
-    if (*p == '+' || *p == '-') {
-        negative = (*p == '-');
-        ++p;
+    if (peek() == '+' || peek() == '-') {
+        negative = (peek() == '-');
+        take();
     }
-    if (*p < '0' || *p > '9') {
+    if (detail::python_decimal_value(peek()) < 0) {
         return false;
     }
     const unsigned long long limit = static_cast<unsigned long long>(LLONG_MAX) + (negative ? 1ULL : 0ULL);
     unsigned long long value = 0;
-    bool prev_digit = true;  // the first character is a digit (checked above)
-    for (; *p != '\0'; ++p) {
-        const char c = *p;
-        if (c >= '0' && c <= '9') {
-            const unsigned digit = static_cast<unsigned>(c - '0');
-            if (value > (limit - digit) / 10ULL) {
-                return false;
+    bool prev_digit = true;  // the first code point is a digit (checked above)
+    for (; i < input.size();) {
+        const unsigned cp = take();
+        const int digit = detail::python_decimal_value(cp);
+        if (digit >= 0) {
+            const unsigned u = static_cast<unsigned>(digit);
+            if (value > (limit - u) / 10ULL) {
+                return false;  // beyond long long; Python ints are arbitrary precision
             }
-            value = value * 10ULL + digit;
+            value = value * 10ULL + u;
             prev_digit = true;
-        } else if (c == '_') {
+        } else if (cp == '_') {
             if (!prev_digit) {
                 return false;
             }
@@ -58,10 +63,10 @@ bool parse_python_int(const char* text, long long* out) {
     if (!prev_digit) {  // trailing underscore
         return false;
     }
-    while (is_ascii_space(*p)) {
-        ++p;
+    while (i < input.size() && is_python_whitespace(peek())) {
+        take();
     }
-    if (*p != '\0') {
+    if (i != input.size()) {
         return false;
     }
     if (negative) {
@@ -193,6 +198,10 @@ unsigned lower_code_point(unsigned code) {
 }
 
 }  // namespace detail
+
+int python_decimal_value(unsigned code) {
+    return detail::python_decimal_value(code);
+}
 
 std::string python_lower(const std::string& text) {
     const std::vector<unsigned> codes = detail::decode_utf8(text);

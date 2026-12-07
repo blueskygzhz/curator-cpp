@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "curator/backends/utils.h"
+#include "curator/stages/detail/fragments.h"
 #include "curator/third_party/cosmos_xenna/utils/approx.h"
 
 namespace curator {
@@ -16,23 +17,7 @@ namespace private_ {
 
 namespace {
 
-std::string py_repr_string(const std::string& text) {
-    const bool has_single = text.find('\'') != std::string::npos;
-    const bool has_double = text.find('"') != std::string::npos;
-    const char quote = (has_single && !has_double) ? '"' : '\'';
-    std::string out;
-    out.push_back(quote);
-    for (const char c : text) {
-        if (c == quote || c == '\\') {
-            out.push_back('\\');
-            out.push_back(c);
-        } else {
-            out.push_back(c);
-        }
-    }
-    out.push_back(quote);
-    return out;
-}
+using detail::py_repr_string;
 
 const char* execution_mode_name(ExecutionMode mode) {
     switch (mode) {

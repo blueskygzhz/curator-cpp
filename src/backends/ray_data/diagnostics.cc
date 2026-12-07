@@ -3,6 +3,7 @@
 #include "curator/backends/ray_data/diagnostics.h"
 
 #include "curator/backends/utils.h"
+#include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/io/jsonl.h"
 
 #include <sstream>
@@ -17,7 +18,8 @@ std::string format_logfmt_event(const std::string& event,
         std::string formatted;
         switch (value.kind) {
             case LogFieldValue::kString:
-                formatted = encode_json_string(value.text);
+                // upstream json.dumps(value): ensure_ascii=True, '/' not escaped.
+                formatted = detail::py_json_quote_ascii(value.text);
                 break;
             case LogFieldValue::kNull:
                 formatted = "null";

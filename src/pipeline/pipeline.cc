@@ -2,6 +2,7 @@
 
 #include "curator/pipeline/pipeline.h"
 
+#include "curator/backends/utils.h"
 #include "curator/tasks/sentinels.h"
 
 #include <cmath>
@@ -11,17 +12,9 @@
 namespace curator {
 namespace {
 
-// Python str(float): integral values keep one decimal, others use the shortest round-trip
-// representation (matched by printing with enough precision and trimming).
+// Python str(float) in describe() output is repr(float); py_float_repr provides it.
 std::string py_float_str(double value) {
-    std::ostringstream out;
-    out.precision(15);
-    out << value;
-    std::string text = out.str();
-    if (text.find_first_of(".eE") == std::string::npos) {
-        text += ".0";
-    }
-    return text;
+    return py_float_repr(value);
 }
 
 }  // namespace

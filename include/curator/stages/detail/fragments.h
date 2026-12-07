@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "curator/backends/utils.h"
+#include "curator/python_semantics.h"
 #include "curator/stages/text/io/jsonl.h"
 
 namespace curator {
@@ -46,6 +47,33 @@ inline bool fragment_is_array(const std::string& f) {
     return !f.empty() && f[0] == '[';
 }
 
+// Python repr() of a decoded JSON container value (str({"a": 1}) == "{'a': 1}");
+// defined below after py_repr_string. Object keys render in JSON insertion order
+// (the record map is insertion-ordered), matching CPython dict repr.
+inline std::string fragment_to_python_repr(const std::string& f);
+
+// pandas to_json (vendored ujson) double formatting: %.10f with trailing-zero
+// trimming inside 1e-16 < |v| <= 1e16, %.10g outside, and v == 0 (any sign)
+// renders "0.0". Verified byte-for-byte against pandas 2.3.2 on this platform.
+inline std::string pandas_json_double(double value) {
+    if (value == 0.0) {
+        return "0.0";  // -0.0 loses its sign in the upstream v == 0 branch
+    }
+    const double magnitude = value < 0 ? -value : value;
+    char buffer[64];
+    if (magnitude > 1e-16 && magnitude <= 1e16) {
+        std::snprintf(buffer, sizeof buffer, "%.10f", value);
+        std::string out = buffer;
+        out.erase(out.find_last_not_of('0') + 1);
+        if (out.back() == '.') {
+            out.push_back('0');
+        }
+        return out;
+    }
+    std::snprintf(buffer, sizeof buffer, "%.10g", value);
+    return buffer;
+}
+
 // Python str() of the JSON value a fragment decodes to (pandas .astype(str)).
 inline std::string fragment_to_py_str(const std::string& f) {
     if (f.empty()) {
@@ -69,7 +97,7 @@ inline std::string fragment_to_py_str(const std::string& f) {
     if (fragment_is_number(f)) {
         return py_float_repr(std::strtod(f.c_str(), nullptr));
     }
-    return f;
+    return fragment_to_python_repr(f);
 }
 
 inline double fragment_to_double(const std::string& f) {
@@ -112,12 +140,16 @@ inline bool fragment_less(const std::string& a, const std::string& b) {
         if (fragment_is_int(a) && fragment_is_int(b)) {
             return fragment_to_int(a) < fragment_to_int(b);
         }
-        const double da = fragment_to_double(a);
-        const double db = fragment_to_double(b);
-        if (da != db) {
-            return da < db;
-        }
-        return false;
+        // Mixed int/float compares exactly like CPython: widen the int to long double
+        // (lossless for int64) instead of parsing both through double, which would
+        // collapse 9007199254740993 and 9007199254740992.0 to the same value.
+        const long double da =
+            fragment_is_int(a) ? static_cast<long double>(fragment_to_int(a))
+                               : static_cast<long double>(fragment_to_double(a));
+        const long double db =
+            fragment_is_int(b) ? static_cast<long double>(fragment_to_int(b))
+                               : static_cast<long double>(fragment_to_double(b));
+        return da < db;
     }
     if (a_num != b_num) {
         return a_num;
@@ -158,8 +190,13 @@ inline std::string pandas_mixed_sort_error(const std::string& a, const std::stri
 }
 
 // Scans key fragments in order and throws std::invalid_argument with pandas'
-// mixed-type message at the first number/non-number kind change (nulls skipped,
-// numbers and strings each internally comparable).
+// mixed-type message at the first kind change (nulls skipped). The message lists the
+// later value's type first, matching numpy's comparison order for two-element
+// single-column sort_values ("'<' not supported between instances of ..."); longer
+// arrays hit the offending pair in quicksort order, which is not deterministic to
+// replicate — parity exercises the two-element case. Use only where upstream takes a
+// single-column sort_values (groupby keys and multi-column sort_values in modern
+// pandas order mixed types without raising: numbers first, then strings).
 inline void fragment_sort_check(const std::vector<std::string>& keys) {
     bool have_kind = false;
     FragmentSortKind kind = kSortNull;
@@ -182,29 +219,58 @@ inline void fragment_sort_check(const std::vector<std::string>& keys) {
 }
 
 // Python repr() of a decoded string value (error messages): single quotes unless the
-// value contains a single quote and no double quote; backslash/newline/carriage
-// return/tab escaped. Non-printable code points are not escaped (documented
-// deviation; parity uses printable ASCII here).
+// value contains a single quote and no double quote; backslash, newline, carriage
+// return and tab use the short escapes; other non-printable code points render as
+// \xXX / \uXXXX / \UXXXXXXXX like CPython (str.isprintable, Unicode 13.0.0).
 inline std::string py_repr_string(const std::string& value) {
     const bool has_single = value.find('\'') != std::string::npos;
     const bool has_double = value.find('"') != std::string::npos;
     const char quote = (has_single && !has_double) ? '"' : '\'';
     std::string out;
     out.push_back(quote);
-    for (const char c : value) {
+    for (std::size_t i = 0; i < value.size();) {
+        const char c = value[i];
         if (c == '\\') {
             out += "\\\\";
+            ++i;
         } else if (c == '\n') {
             out += "\\n";
+            ++i;
         } else if (c == '\r') {
             out += "\\r";
+            ++i;
         } else if (c == '\t') {
             out += "\\t";
+            ++i;
         } else if (c == quote) {
             out.push_back('\\');
             out.push_back(c);
+            ++i;
+        } else if (static_cast<unsigned char>(c) < 0x80) {
+            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) == 0x7f) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned char>(c));
+                out += buf;
+            } else {
+                out.push_back(c);
+            }
+            ++i;
         } else {
-            out.push_back(c);
+            const std::size_t start = i;
+            const unsigned code = next_utf8_code_point(value, i);
+            if (detail::python_isprintable(code)) {
+                out.append(value, start, i - start);
+            } else {
+                char buf[16];
+                if (code < 0x100) {
+                    std::snprintf(buf, sizeof(buf), "\\x%02x", code);
+                } else if (code < 0x10000) {
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", code);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "\\U%08x", code);
+                }
+                out += buf;
+            }
         }
     }
     out.push_back(quote);
@@ -241,6 +307,56 @@ inline std::string py_repr_string_list(const std::vector<std::string>& values) {
     return out;
 }
 
+inline std::string fragment_to_python_repr(const std::string& f) {
+    if (fragment_is_object(f)) {
+        const JsonMap object = decode_json_object(f);
+        std::string out = "{";
+        bool first = true;
+        for (const auto& entry : object) {
+            if (!first) {
+                out += ", ";
+            }
+            first = false;
+            out += py_repr_string(entry.first);
+            out += ": ";
+            out += fragment_to_python_repr(entry.second);
+        }
+        out.push_back('}');
+        return out;
+    }
+    if (fragment_is_array(f)) {
+        const std::vector<std::string> elements = decode_json_array(f);
+        std::string out = "[";
+        for (std::size_t i = 0; i < elements.size(); ++i) {
+            if (i) {
+                out += ", ";
+            }
+            out += fragment_to_python_repr(elements[i]);
+        }
+        out.push_back(']');
+        return out;
+    }
+    if (f == "null") {
+        return "None";
+    }
+    if (f == "true") {
+        return "True";
+    }
+    if (f == "false") {
+        return "False";
+    }
+    if (fragment_is_string(f)) {
+        return py_repr_string(decode_json_string(f));
+    }
+    if (fragment_is_int(f)) {
+        return f;
+    }
+    if (fragment_is_number(f)) {
+        return py_float_repr(std::strtod(f.c_str(), nullptr));
+    }
+    return f;
+}
+
 // json.dumps(decoded string, ensure_ascii=False): '"' '\\' and the short escapes
 // \b \f \n \r \t; other control characters below 0x20 as lowercase \u00xx;
 // everything else (including non-ASCII) verbatim. Python does not escape '/'.
@@ -270,12 +386,54 @@ inline std::string py_json_quote(const std::string& value) {
     return out;
 }
 
+// json.dumps(decoded string) with the default ensure_ascii=True: like py_json_quote
+// but every non-ASCII code point becomes lowercase \uXXXX (surrogate pairs above
+// the BMP). '/' is still not escaped.
+inline std::string py_json_quote_ascii(const std::string& value) {
+    std::string out = "\"";
+    for (std::size_t i = 0; i < value.size();) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c < 0x80) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20 || c == 0x7f) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+            }
+            ++i;
+            continue;
+        }
+        const unsigned code = next_utf8_code_point(value, i);
+        char buf[16];
+        if (code <= 0xffff) {
+            std::snprintf(buf, sizeof buf, "\\u%04x", code);
+            out += buf;
+        } else {
+            const unsigned adjusted = code - 0x10000;
+            std::snprintf(buf, sizeof buf, "\\u%04x\\u%04x", 0xd800 + (adjusted >> 10),
+                          0xdc00 + (adjusted & 0x3ff));
+            out += buf;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 // json.dumps(value, ensure_ascii=False) with Python's default separators (", ",
-// ": ") for a raw fragment. Object keys are emitted sorted (the port's object
-// decoder is a std::map); Python preserves insertion order, which only matters
-// when the dumped text itself is compared byte-wise (parity compares parsed
-// values). Numbers pass through unnormalized (documented deviation for floats
-// with non-canonical spellings).
+// ": ") for a raw fragment. Object keys are emitted in JSON insertion order,
+// matching Python dict order. Numbers pass through unnormalized (documented
+// deviation for floats with non-canonical spellings).
 inline std::string python_json_dumps(const std::string& f) {
     if (fragment_is_object(f)) {
         const JsonMap object = decode_json_object(f);

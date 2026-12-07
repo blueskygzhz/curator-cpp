@@ -13,28 +13,34 @@
 #include <stdexcept>
 
 #include "curator/python_semantics.h"
+#include "curator/stages/detail/fragments.h"
 
 namespace curator {
 namespace {
 
-std::string trim_lower(std::string value) {
+// Python str.strip().lower(): the Unicode whitespace set and full case folding.
+std::string trim_lower(const std::string& value) {
     std::size_t begin = 0;
     std::size_t end = value.size();
-    while (begin < end && (value[begin] == ' ' || value[begin] == '\t' || value[begin] == '\n' ||
-                           value[begin] == '\r' || value[begin] == '\v' || value[begin] == '\f')) {
-        ++begin;
-    }
-    while (end > begin && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\n' ||
-                           value[end - 1] == '\r' || value[end - 1] == '\v' || value[end - 1] == '\f')) {
-        --end;
-    }
-    value = value.substr(begin, end - begin);
-    for (char& c : value) {
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c + ('a' - 'A'));
+    while (begin < end) {
+        std::size_t i = begin;
+        if (!is_python_whitespace(next_utf8_code_point(value, i))) {
+            break;
         }
+        begin = i;
     }
-    return value;
+    while (end > begin) {
+        std::size_t start = end - 1;
+        while (start > begin && (static_cast<unsigned char>(value[start]) & 0xC0) == 0x80) {
+            --start;
+        }
+        std::size_t i = start;
+        if (i >= end || !is_python_whitespace(next_utf8_code_point(value, i)) || i != end) {
+            break;
+        }
+        end = start;
+    }
+    return python_lower(value.substr(begin, end - begin));
 }
 
 long long get_int_env_var(const char* env_var, const char* fallback_name, bool has_fallback,
@@ -57,8 +63,11 @@ long long get_int_env_var(const char* env_var, const char* fallback_name, bool h
     }
     long long value = 0;
     if (!parse_python_int(env_value, &value)) {
+        // f"...got {env_value!r}": repr() picks double quotes around values that
+        // contain a single quote but no double quote.
         throw std::invalid_argument(std::string("Environment variable ") + resolved +
-                                    " must contain an integer, got '" + env_value + "'");
+                                    " must contain an integer, got " +
+                                    detail::py_repr_string(env_value));
     }
     return value;
 }
@@ -86,8 +95,8 @@ bool SlurmArrayConfig::from_env(SlurmArrayConfig& out) {
     }
     if (!in_list(true_values, 4, enabled)) {
         throw std::invalid_argument("Environment variable NEMO_CURATOR_SLURM_ARRAY_ENABLED must be one of "
-                                    "['0', '1', 'false', 'no', 'off', 'on', 'true', 'yes'], got '" +
-                                    enabled + "'");
+                                    "['0', '1', 'false', 'no', 'off', 'on', 'true', 'yes'], got " +
+                                    detail::py_repr_string(enabled));
     }
     const bool has_shard_index = in_env(kSlurmArrayShardIndexEnvVar) || in_env("SLURM_ARRAY_TASK_ID");
     const bool has_total_shards = in_env(kSlurmArrayTotalShardsEnvVar) || in_env("SLURM_ARRAY_TASK_COUNT");
