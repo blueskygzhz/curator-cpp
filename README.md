@@ -1,0 +1,352 @@
+# curator-cpp
+
+NVIDIA NeMo Curator 文本清洗阶段的严格 C++11 重实现，通过与上游 Python 实现的
+差分 parity 测试证明行为一致。
+
+上游对照版本：`/data/workspace/QQMail/Curator`（`nemo_curator/stages/text`）。
+
+## 构建与测试
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build
+```
+
+四个测试：
+
+| 测试 | 内容 |
+| --- | --- |
+| `curator.pipeline` | 管道/读写/去重等 C++ 单元测试（`curator-tests`） |
+| `curator.cli` | CLI 端到端测试（`tests/cli_test.cmake`） |
+| `curator.score_filter` | 过滤器单元测试（`curator-score-filter-tests`） |
+| `curator.score_filter_parity` | 与上游 Python 的差分 parity（需 python3 + pandas，缺失时跳过） |
+
+parity 测试手动运行（可多 seed）：
+
+```sh
+PYTHONHASHSEED=42 python3 tests/score_filter_parity.py \
+    ./build/curator-cpp ./build/curator-score-filter-tests
+```
+
+## 功能覆盖
+
+### 过滤器（对齐上游 28/35 个 `DocumentFilter`）
+
+| CLI 名 | 上游类 | 说明 |
+| --- | --- | --- |
+| `word-count` | `WordCountFilter` | 词数区间 |
+| `long-word` | `LongWordFilter` | 最长词长度 |
+| `mean-word-length` | `MeanWordLengthFilter` | 平均词长 |
+| `non-alpha-numeric` | `NonAlphaNumericFilter` | 非字母数字字符占比 |
+| `numbers` | `NumbersFilter` | 数字占比 |
+| `white-space` | `WhiteSpaceFilter` | 空白占比 |
+| `parentheses` | `ParenthesesFilter` | 括号占比 |
+| `urls` | `UrlsFilter` | URL 占比 |
+| `pornographic-urls` | `PornographicUrlsFilter` | 色情 URL（复刻 `regex_url.findall`） |
+| `punctuation` | `PunctuationFilter` | 标点占比 |
+| `repeated-lines` | `RepeatedLinesFilter` | 重复行占比 |
+| `repeated-paragraphs` | `RepeatedParagraphsFilter` | 重复段落占比 |
+| `repeated-lines-by-char` | `RepeatedLinesByCharFilter` | 重复行（按字符） |
+| `repeated-paragraphs-by-char` | `RepeatedParagraphsByCharFilter` | 重复段落（按字符） |
+| `repeating-top-ngrams` | `RepeatingTopNGramsFilter` | 高频 n-gram 重复 |
+| `repeating-duplicate-ngrams` | `RepeatingDuplicateNGramsFilter` | 重复 n-gram |
+| `symbols-to-words` | `SymbolsToWordsFilter` | 符号/词比（`--lang`） |
+| `boilerplate` | `BoilerPlateStringFilter` | 样板字符串 |
+| `words-with-alphabets` | `WordsWithoutAlphabetsFilter` | 含字母表字符的词占比（`--lang`） |
+| `common-english-words` | `CommonEnglishWordsFilter` | 常见英文词占比 |
+| `ellipsis` | `EllipsisFilter` | 省略号占比 |
+| `bullets` | `BulletsFilter` | 项目符号行占比 |
+| `alpha-filter` | `AlphaFilter` | 字母词占比 |
+| `num-lines` | `NumberOfLinesOfCodeFilter` | 代码行数（`--lang`，`--extension`） |
+| `xml-header` | `XMLHeaderFilter` | XML 头 |
+| `substring` | `SubstringFilter` | 子串匹配（`--substring`/`--position prefix\|suffix\|any`） |
+| `histogram` | `HistogramFilter` | 直方图字符占比（`--lang`、`--threshold`、`--cache-dir`、`--threshold-char`） |
+| `per-extension` | `PerExtensionFilter` | 按扩展名过滤（`--extension`/`--no-extension`、`--metadata-file`） |
+
+### 修改器
+
+| CLI 名 | 上游类 | 说明 |
+| --- | --- | --- |
+| `line-remover` | `LineRemover` | 删除匹配行（`--pattern`，可多次） |
+| `quotation-remover` | `QuotationRemover` | 删除引号 |
+| `url-remover` | `UrlRemover` | 删除 URL |
+| `markdown-remover` | `MarkdownRemover` | 删除 Markdown 标记 |
+| `newline-normalizer` | `NewlineNormalizerModifier` | 换行规范化 |
+| `slicer` | `Slicer` | 切片（`--left-index/--left-text`、`--right-index/--right-text`、边界包含选项、`--strip`） |
+| `fasttext-label` | `FastTextLabelModifier` | 加 fastText 标签（`--label`） |
+| `boilerplate-string` | `BoilerPlateStringModifier` | 删除页眉/页脚样板段落（privacy policy、terms of use、lorem ipsum 等） |
+
+### 显式拒绝（依赖上游第三方运行时，exit 2）
+
+以下过滤器/修改器在 CLI 中**已知但不可用**，报
+`requires the upstream X dependency and is not available in the C++ port`（exit code 2），
+而非 unknown-filter：
+
+| CLI 名 | 上游类 | 缺失依赖 |
+| --- | --- | --- |
+| `python-comment-ratio` | `PythonCommentToCodeFilter` | CPython tokenize/ast（解释器级行为，无法 C++11 严格对齐） |
+| `comment-ratio` | `GeneralCommentToCodeFilter` | comment_parser |
+| `html-boilerplate` | `HTMLBoilerplateFilter` | BeautifulSoup |
+| `tokenizer-fertility` | `TokenizerFertilityFilter` | sentencepiece |
+| `token-count` | `TokenCountFilter` | transformers |
+| `fasttext-quality` | `FastTextQualityFilter` | fasttext |
+| `fasttext-lang-id` | `FastTextLangId` | fasttext |
+| `unicode-reformatter` | `UnicodeReformatter` | ftfy |
+
+## 模块覆盖（backends / eval / tasks）
+
+上游 `nemo_curator` 包中 `stages/text` 之外的模块按可移植性分类：
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| `tasks/interleaved.py` source_ref | 已移植 | `build_source_ref`/`parse_source_ref`（`include/curator/tasks.h`），Python `json.dumps(ensure_ascii=True)` 格式逐字节对齐 |
+| `tasks/video.py` 纯逻辑 | 已移植 | `Clip.duration`、`ClipStats.combine`、`Video.fraction/weight/has_metadata/is_10_bit_color/input_path`；ffmpeg 元数据提取显式拒绝 |
+| `tasks/*` 容器层 | 不移植 | `DocumentBatch`/`ImageBatch` 等是 pandas/PyArrow 数据框封装，C++ 端口以自有 `DocumentBatch`（JSONL 结构）对应 |
+| `tasks/sentinels.py`、`tasks/utils.py` | 不移植 | 分布式执行框架（Ray executor / resumability）内部构件，无对应执行框架 |
+| `eval/llm_judge/workflow.py` `_keep_judge_score` | 已移植 | `keep_judge_score` + `FilterOperator`（`include/curator/llm_judge.h`），复刻 Python 比较语义（bool/int/float 互比、混合类型 TypeError→False、`in` 的容器/子串/键查找规则） |
+| `eval/llm_judge` 其余 | 不移植 | 需要 data_designer、Dynamo/vLLM 推理服务和 Ray Data 执行器 |
+| `utils/hash_utils.py` | 已移植 | `get_deterministic_hash`（SHA-256 实现，`include/curator/utils.h`） |
+| `utils/grouping.py` | 已移植 | `split_by_chunk_size` / `split_into_n_chunks` / `pairwise` |
+| `utils/file_utils.py` 纯字符串逻辑 | 已移植 | `get_default_file_extensions`、`filter_files_by_extension`、`infer_dataset_name_from_path`、`parse_bytes_string_to_int`（dask parse_bytes）；`split_protocol` 移植 fsspec 常见 scheme 子集 |
+| `utils/*` 其余 | 不移植 | fsspec 文件系统操作、tar/存储/重试等 I/O 工具 |
+| `stages/deduplication/fuzzy/*`、`stages/math/*` | 不移植 | 依赖 cuDF/numpy GPU 管线（MinHash、connected components）或 transformers 分词 |
+| `models/*`、`core/*`、`metrics/*`、`pipeline/*`、`config/*` | 不移植 | 模型推理封装（vLLM/torch）、推理服务、Prometheus 监控、执行框架、YAML 运行配置 |
+| `backends/base.py` 纯逻辑 | 已移植 | `BaseStageAdapter` 的 `_post_process_task_ids`（确定性 task_id 派生）与 `_apply_resumability_counters`（opt-in resumability 计数），`NodeInfo`/`WorkerMetadata`/`BaseExecutor` 接口（`include/curator/backends/base.h`）；`process_batch` 编排（StageTimer、`record_failed_tasks`、perf 统计）属执行框架，不移植 |
+| `backends/utils.py` 纯逻辑 | 已移植 | `merge_executor_configs`（递归深合并，JSON 对象以 raw-fragment map 表示）、`warn_on_env_var_override`/`overridden_env_vars`、`RayStageSpecKeys` 常量、`get_configured_actor_pool_sizing_keys`、`validate_num_workers_per_node`、`get_num_workers_for_nodes`、`ProcessingStage._validate_worker_sizing`（自由函数形式）（`include/curator/backends/utils.h`）；依赖 Ray 资源查询的函数不移植 |
+| `backends/slurm_array.py` 纯逻辑 | 已移植 | `SlurmArrayConfig.from_env`（`_get_int_env_var` 复刻 Python `int()`：PEP 515 下划线、空白、符号）、`resolve_slurm_array_config`（校验 + 越界告警文本）、`configure_slurm_array_source_filtering`、`is_slurm_array_driver_process`、`slurm_array_shard_for_task`、`filter_slurm_array_source_tasks`、`format_slurm_array_indices`、`SlurmArrayRetryPlan`/`SlurmArrayRetrySubmission`/`build_slurm_array_retry_submissions`（`include/curator/backends/slurm_array.h`） |
+| `backends/slurm_array.py` completion manifest I/O | 不移植 | `build_slurm_array_completion_manifest`/`find_slurm_array_retries` 依赖 `utils/retry_manifest`+`atomic_io` 的 checkpoint 文件格式 |
+| `backends/ray_actor_pool/utils.py` 纯逻辑 | 已移植 | `NoResourcesAvailableError`、`available_actor_pool_resources`、`update_resource_baseline`、`calculate_optimal_actors_for_resources`（CPU/GPU 约束、num_workers/num_workers_per_node 上限截断告警、batch 数估计；可用量快照与节点数由调用方提供）（`include/curator/backends/ray_actor_pool/utils.h`）；查询 Ray 集群与 `time.sleep` 等待循环的函数不移植 |
+| `backends/ray_actor_pool/executor.py` 纯逻辑 | 已移植 | `_parse_runtime_env`、`_get_actor_options`、`_get_stage_spec`（use_task_weights 非 RAFT 校验）、`_generate_task_batches`（加权 LPT 贪心复刻稳定降序排序与 (weight, len) argmin；非加权路径复刻 `numpy.array_split` 切分、空批丢弃与 numpy 错误消息）（`include/curator/backends/ray_actor_pool/executor.h`，以任务下标代替 Task 对象）；`RayActorPoolExecutor` 类不移植 |
+| `backends/ray_data/utils.py` | 已移植 | `get_actor_compute_strategy_for_stage`（含 ray 2.57.0 `ActorPoolStrategy` 构造期校验的逐消息复刻，含 `str(ValueError(...))` 元组渲染）、`is_actor_stage`（`include/curator/backends/ray_data/utils.h`） |
+| `backends/ray_data/diagnostics.py` 纯格式化 | 已移植 | `format_logfmt_event`（json.dumps/None/小写 bool 分派）、`execution_resource_fields`、`DiagnosticsInstallStatus`（`include/curator/backends/ray_data/diagnostics.h`）；install_* 猴子补丁与 `_milliseconds` 不移植 |
+| `backends/ray_data/adapter.py`、`executor.py`、`ray_actor_pool/{adapter,raft_adapter,shuffle_adapter}.py` | 不移植 | Ray actor 类 / Ray Data UDF / 执行器，依赖 Ray 运行时与动态类创建 |
+| `backends/xenna/executor.py` 纯逻辑 | 已移植 | `_default_pipeline_config` 默认值、`_get_pipeline_config`（config→默认→None 回退）、`__init__` 的 ignore_head_node 校验、`execute()` 的阶段 sizing 校验与 legacy 回退（严格保持上游校验顺序：spec 含 num_workers → 方法值校验 → legacy 值校验 → 双 per-node 冲突 → num_workers 与 per-node 冲突）（`include/curator/backends/xenna/executor.h`）；驱动 Cosmos-Xenna/Ray 的执行本体不移植 |
+| `backends/xenna/adapter.py` 纯逻辑 | 已移植 | `CuratorRuntimeEnv`（保序 `format()`、`extra_env_vars` 初始化为 env_vars 副本且可被 Xenna 改写；`to_ray_runtime_env()` 不移植）、`stage_batch_size`（缺省 1）、`env_info` 判空、`create_named_xenna_stage_adapter` 的类名重命名语义（`include/curator/backends/xenna/adapter.h`）；XennaStageAdapter 类本体与 Xenna 资源/元数据转换不移植 |
+| `backends/internal/raft/ray_comms.py` 校验逻辑 | 已移植 | `validate_nccl_root_location`（复刻上游 `in` 对字符串的子串语义）（`include/curator/backends/internal/raft/ray_comms.h`）；NCCL/uuid 会话机制不移植 |
+| `fern/` | 不适用 | 文档站，非代码 |
+
+已移植部分均有与上游的差分 parity 测试（`compare_source_ref`、`compare_judge`、
+`compare_pipeline_backend`，覆盖 `BaseStageAdapter` task_id/resumability 与
+slurm_array env/分片/resolve/retry 规划；`compare_portable_backends`，覆盖
+backends/utils、ray_actor_pool utils/executor、ray_data utils/diagnostics、
+raft ray_comms 与 xenna executor/adapter 的全部移植函数）。
+
+## 模块覆盖（stages/text 其余子包清点）
+
+上游 `stages/text` 除 filters/modifiers（上表）外的子包，逐个子包对齐状态：
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| `modules/splitter.py`、`modules/joiner.py`、`modules/add_id.py` | 已移植 | `DocumentSplitter`（字面量分隔 explode+per-document segment id；null/非字符串文本按 pandas 宽容 `.str` 语义成为单 null 段）、`DocumentJoiner`（groupby 按键排序、text 列 `astype(str)` 拼接、其余列 first、缺失 segment_id 排尾、`max_length` 累加器路径含逐文档 segment 重编号、`__post_init__` 校验消息；null 文本拼接复刻 Python TypeError 消息）、`AddId`（task_id 前缀 id 生成、已存在列 ValueError）（`include/curator/stages/text/modules.h`，JSONL DocumentBatch 上操作，列序由调用方显式提供） |
+| `utils/text_utils.py` 纯函数 | 已移植 | `get_paragraphs`/`get_sentences`/`get_ngrams`/`is_paragraph_indices_in_top_or_bottom_only`/`remove_punctuation`/`get_words`（复刻 lower→ASCII 标点 translate→按码点扫描、`strip()` 空白集、Final Sigma）（`include/curator/stages/text/text_utils.h`） |
+| `utils/constants.py` | 已移植 | 全部数据常量与 6 个编译正则的匹配行为（`regex_alpha`/`regex_digit` 的 POSIX 类表直接从 `regex` 模块枚举：Unicode-aware alpha、ASCII-only digit；`regex_url` 复用 filters/detail 移植）（`include/curator/stages/text/constants.h`） |
+| `modifiers/modifier.py` 字段归一化 | 已移植 | `_validate_and_normalize_modifiers`/`_normalize_input_fields`/`_normalize_output_fields`/`_get_modifier_stage_name`，ValueError/TypeError 消息逐字对齐（`include/curator/stages/text/modifiers/modifier.h`）；`Modify.process` 的 pandas apply 属容器层，不移植 |
+| `utils/text_utils.py` 注释/docstring 提取、`utils/text.py` | 不移植 | 前者依赖 CPython `tokenize`/`ast` 模块行为；后者依赖 cuDF Series |
+| `modifiers/unicode/` | 不移植 | 依赖 ftfy（见显式拒绝表） |
+| `classifiers/` | 不移植 | 模型推理封装（aegis/quality/domain/fineweb_edu 等），需要推理运行时与模型权重 |
+| `download/` | 不移植 | 网络下载/WARC 解析/html 正文提取框架（common_crawl/wikipedia/arxiv），依赖 fsspec/warcio/justext 等 |
+| `embedders/`、`models/` | 不移植 | vLLM/分词器封装 |
+| `experimental/translation/` | 不移植 | 翻译服务流水线（aws/google/nmt 后端） |
+| `io/reader/{lance,parquet}.py`、`io/writer/{lance,parquet,megatron_tokenizer}.py` | 不移植 | 依赖 pyarrow/lance/分词器；JSONL 读写已移植（`stages/text/io/jsonl.h`） |
+| `io/writer/utils.py` | 已移植 | `batched()`（分组宽度 n、尾部短组、空输入无输出、n < 1 逐字 ValueError 消息；Python `bool` 是 `int` 子类，`True`/`False` 行为同 1/0，C++ 以整型参数对应）（`include/curator/stages/text/io/writer/utils.h`，模板即头文件） |
+| `io/reader/base.py`、`io/writer/base.py` | 不移植 | `DocumentReader`/`DocumentWriter` 抽象基类，fsspec/pyarrow 流封装，属容器层 |
+| `filters/doc_filter.py`、`modifiers/doc_modifier.py` | 不移植 | `DocumentFilter`/`DocumentModifier` 抽象基类（`__call__`/pandas apply 模板），属容器层；C++ 端口以各具体过滤器的自由函数/类对应 |
+| `deduplication/removal.py`、`removal_workflow.py`、`semantic.py` | 不移植 | 依赖 parquet 读取与 embedding；exact dedup 已在 `stages/deduplication/exact` 移植 |
+
+`compare_stages_text_modules` 差分覆盖以上全部已移植函数（上游 pandas 代码直接执行对比）；
+`compare_stages_text_io` 覆盖 `batched()`（上游 generator 代码直接执行对比，含 n < 1 错误消息与 bool/int 语义）。
+
+## 模块覆盖（stages 其余子包：audio / image / interleaved / math / synthetic / video）
+
+上游 `stages/` 除 text、deduplication/exact 外的子包，逐个对齐状态：
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| `math/download/mime_types.py` | 已移植 | 4 个 MIME 类型集合（TEXT/HTML × header/magic，共 81 项，`std::set` 镜像 membership）（`include/curator/stages/math/download/mime_types.h`） |
+| `math/modifiers/merge_chunks.py` | 已移植 | `ChunkMergeStage.process`：dedup(keep first)、标记/null/空/换行过滤、(groupby, chunk_id) 排序、concat（pandas `.astype(str)` 含数值列 null→"nan"/对象列 null→"None" 的 dtype 推断）、sum（NaN 跳过、含 null 转 float）、first（首个非 null）、max_text_length 后过滤（Python len）（`include/curator/stages/math/modifiers/merge_chunks.h`，JSONL DocumentBatch 上操作） |
+| `interleaved/utils/constants.py` | 已移植 | 3 个默认扩展名元组（保序）（`include/curator/stages/interleaved/utils/constants.h`） |
+| `interleaved/utils/validation_utils.py` | 已移植 | `resolve_storage_options`（source_storage_options 非空 dict 优先，回退 io_kwargs）、`validate_and_project_source_fields`（reserved 键 ValueError 消息逐字、缺失键补 None 告警、dict/list 值 `json.dumps(ensure_ascii=False)` 重导出）（`include/curator/stages/interleaved/utils/validation_utils.h`） |
+| `interleaved/filter/image_to_text_ratio_filter.py` | 已移植 | `content_keep_mask`：按 sample_id 分组（null 键 groupby 丢弃→fillna 保留）、modality 计数、`len(str(text).split())` 词数（Python 空白集）、min/max ratio 区间（默认 max 为 inf）（`include/curator/stages/interleaved/filter/image_to_text_ratio.h`） |
+| `synthetic/nemotron_cc/prompts.py` | 已移植 | 7 个 prompt 常量（2 个 system prompt + 5 个含 `{document}` 占位符的模板，逐字符对齐）（`include/curator/stages/synthetic/nemotron_cc/prompts.h`） |
+| `synthetic/omni/utils/conversation.py` | 已移植 | `ConversationSample`/`Message`/`Media` 的 `to_dict`/`from_dict`：媒体类型判别（`t` 假值回退 `type` 别名）、未知类型/非字符串 `t`/意外或缺失 kwarg 的 TypeError/ValueError 消息逐字（kw_only dataclass 消息复刻）、sender 与媒体字段以原始 JSON fragment 往返保真（`include/curator/stages/synthetic/omni/utils/conversation.h`） |
+| `stages/audio/*`（159 文件） | 不移植 | 语音 ASR/TTS/分离/说话人模型推理（TensorRT/torch/nemo 模型权重） |
+| `stages/image/*` | 不移植 | CLIP/aesthetic/nsfw 模型推理（torch）、pyarrow 去重与 IO；`io/convert.py` 为 ImageObject 属性投影容器层，C++ 端口无 ImageBatch 对应物 |
+| `stages/video/*` | 不移植 | ffmpeg 子进程预览/抽帧、transnetv2 镜头切分、cosmos_embed1/CLIP/aesthetic/motion 模型（av/torch/numpy）、vLLM caption、视频写盘 |
+| `math/modifiers/chunking.py` | 不移植 | `TokenSplitterStage` 依赖 transformers AutoTokenizer（分词边界无法 C++ 复刻） |
+| `math/modifiers/llm_cleanup.py`、`math/classifiers/finemath.py` | 不移植 | vLLM 推理 / torch+transformers 分类器 |
+| `math/download/extract.py`、`html_extractors/lynx.py` | 不移植 | python-magic + resiliparse 编码检测 / ftfy + lynx 子进程 HTML 提取 |
+| `stages/interleaved` 其余 | 不移植 | blur/qrcode 过滤器（cv2 Laplacian/QRCodeDetector）、`schema.py`（pyarrow 类型协调）、`materialization.py`（fsspec/PIL/tar 字节物化）、`io/*`+`lance/*`（pyarrow/webdataset/lance）、`pdf/nemotron_parse/*`（推理服务）、`stages.py`（抽象基类+字节物化迭代）、`clip_score_filter.py`（CLIP 模型） |
+| `stages/synthetic` 其余 | 不移植 | data designer / nemotron_cc / omni OCR 等 LLM 数据生成流水线（需要推理运行时与 NeMo 生态） |
+
+`compare_stages_remaining` 差分覆盖以上全部已移植项（上游模块直接 exec / pandas 执行对比，
+含 conversation 全部错误消息路径与 merge_chunks 的 dtype 推断路径）。
+
+## 模块覆盖（终审：utils / core / metrics / tasks 剩余）
+
+对全包逐文件终审后补齐的最后一批，之后上游 `nemo_curator` 无未清点文件：
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| `utils/prompts.py` | 已移植 | 12 个 prompt 模板常量（HTML→text、数学主题分类、代码质量评分、MIND 七种对话范式，`{text}` 占位符保留）（`include/curator/utils/prompts.h`，AST 生成） |
+| `utils/column_utils.py` | 部分移植 | `resolve_filename_column`（true→`file_name`/false→无/字符串→本身，非法值 ValueError 消息逐字）；两个 pyarrow→pandas dtype 映射不移植（返回 pandas/pyarrow dtype 对象，行为随 pandas 版本变化，C++ 无对应类型系统） |
+| `utils/decoder_utils.py` | 部分移植 | `find_closest_indices`（单调数组最近下标，并列取左、越界取末）；视频解码/元数据提取（av/PyNvVideoCodec）不移植 |
+| `utils/writer_utils.py` | 部分移植 | `JsonEncoderCustom.default` 的 UUID 分支（复用 cosmos `parse_python_uuid` 的 uuid.UUID() 接受规则，规范 8-4-4-4-4 小写；非法输入抛 uuid 模块消息）；write_* 写盘函数不移植 |
+| `core/constants.py`、`core/serve/constants.py` | 已移植 | Ray/Serve 默认端口与超时（15+7 项，两个重名常量 serve 侧以 `serve_` 前缀区分）、`WORKER_NODE_LABEL`/`NOSET_CUDA_RUNTIME_ENV` JSON fragment（`include/curator/core/...`） |
+| `metrics/constants.py` | 已移植 | Prometheus/Grafana YAML 模板（format 占位符逐字）与端口/pid 文件名常量；默认 metrics 路径上游内嵌 `os.getuid()`，C++ 以 uid 为参数 |
+| `stages/deduplication/fuzzy/utils.py` | 已移植 | 3 个 fuzzy-dedup 保留列名（头文件常量） |
+| `stages/text/models/utils.py` | 部分移植 | `format_name_with_suffix`（末段 `/` 分割、`-`→`_`、Python lower）+ 4 个批字段常量；`clip_tokens` 依赖 torch 不移植 |
+| `tasks/file_group.py` | 已移植 | `FileGroupTask.get_deterministic_id`（排序路径的确定性哈希，`include/curator/tasks/file_group.h`） |
+| `tasks/lance.py` | 已移植 | `LanceReadTask.get_deterministic_id`（`[path, str(version), *map(str, ids)]` 哈希） |
+| `tasks/ocr.py` | 部分移植 | `OCRDenseItem.from_dict`/`join`（bbox 缺省 [0,0,0,0]、假值文本归 ""、join 空输入 valid=False、bbox 并集）；OCRData 容器（ImageTaskData 子类）不移植 |
+| `utils/` 其余（atomic_io、client_utils、gpu_utils、hf_download_utils、lance、merge_file_prefixes、nvcodec_utils、operation_utils、performance_utils、ray_utils、resumability_*、retry_manifest、split_large_files、storage_utils、vllm_utils、windowing_utils） | 不移植 | fsspec/Ray/GPU/vLLM/torch 依赖、tempfile 上下文管理器、视频编解码、Megatron 索引写盘与 numpy memmap |
+| `models/` 全部 | 不移植 | 模型推理封装（ASR/TTS/CLIP/NSFW/aesthetic/transnetv2/vLLM/omni 等），`prompt_formatter.py` 依赖 torch+transformers |
+| `tasks/audio_task.py` | 不移植 | `_AttrDict` 属性字典是 Python 运行时习惯用法（C++ 直接以 map 访问），AudioTask 属 Task 容器层 |
+| `metrics/utils.py`、`config/run.py`、`pipeline/*`、`core/` 其余 | 不移植 | 安装下载子进程、hydra/omegaconf 配置、管道执行框架、推理服务框架 |
+
+`compare_final_misc` 差分覆盖以上全部已移植项（上游模块直接 exec / numpy 执行对比，含
+resolve_filename_column 与 json-uuid 错误消息路径）。
+
+## 模块覆盖（cosmos-xenna v0.2.0 第三方纯逻辑）
+
+`nemo_curator` 依赖的 cosmos-xenna 包中不依赖 Rust 扩展/Ray 运行时的纯逻辑，按上游包
+布局镜像到 `include/curator/third_party/cosmos_xenna/`：
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| `utils/approx.py` | 已移植 | `float_eq/gt/lt/gte/lte`、`is_almost_whole`（EPSILON=1e-6，上游 `60 * 3.0` 等浮点边界按 double 复刻）（`include/curator/third_party/cosmos_xenna/utils/approx.h`） |
+| `pipelines/private/specs.py` 纯逻辑 | 已移植 | `StageSpec.name`（`Stage %02d - %s`）、`StageSpec.validate`（双 sizing 冲突 ValueError，复刻 f-string `{self.num_workers=}` 调试渲染）、`override_with_pipeline_params`（8 字段 None 回退）、`PipelineConfig`/`StreamingSpecificSpec` 默认值与 attrs repr（含 `ExecutionMode`/IntEnum `VerbosityLevel` 的 `<...: n>` 渲染）、`DashboardSpec.get_ip`、`PipelineSpec.__str__`/`_format_stage_spec`（`required_resources` 为 Rust 渲染，由调用方提供文本）、`make_actor_pool_stage_from_stage_spec` 的 6 项非 None 断言（按上游顺序、空消息）与 `modify_cuda_visible_devices_env_var` 判定（`include/curator/third_party/cosmos_xenna/pipelines/private/specs.h`）；`Stage` ABC、`WrappedStage` 编排与 Ray 执行本体不移植 |
+| `pipelines/private/resources.py` 纯逻辑 | 已移植 | `parse_visible_cuda_devices`（Python `int()` 语义含 PEP 515 下划线/符号 + `uuid.UUID()` 语义含 `urn:`/`{}`/连字符/int(hex,16)  quirks，128 位范围校验）、`filter_gpus_by_cuda_visible_devices`（下标/全 UUID/短前缀 startswith，大小写敏感）、`_get_gpus`（按下标排序+Ray 数量截断）、`_get_cpu_count`（仅 float 生效）、`PoolOfResources`、`Resources.to_dict/to_pool`、`ClusterResources.total_pool/num_nodes`（保 dict 插入序累加）、`DistributedExecutionParams` env 互转（KeyError/int() 错误消息复刻）、`WorkerMetadata.make_dummy/distributed_execution_params`（`include/curator/third_party/cosmos_xenna/pipelines/private/resources.h`）；Rust 支撑的 WorkerShape/WorkerGroup、pynvml GPU 发现、Ray 集群查询不移植 |
+
+cosmos_xenna 是纯 Python，parity（`compare_cosmos_xenna`）直接 exec vendored 上游代码
+（attrs 以 dataclass shim 复刻）；上游 `specs.py`/`resources.py` 中出现的 Unicode Nd 数字
+等极端 `int()` 输入未覆盖。
+
+## 刻意偏差（与上游的有意差异）
+
+1. **诊断输出到 stderr**（上游部分输出到 stdout）；正常结果仍在 stdout。
+2. **仅支持 UTF-8** 输入解码（上游 Python 为 Unicode 字符串）。
+3. **对齐 CPython 3.10.16**：`str.lower()`（含 Final Sigma）、`repr()`、
+   `str.isalpha()`（Unicode 13.0.0 码表）、`int()`/`float()`（Unicode Nd、PEP 515
+   下划线、inf/nan、任意精度 `line_max`）、`csv.reader`/`DictReader`（excel dialect、
+   field limit 131072、NUL 拒绝）、`str.strip()` 空白集（含 U+001C–U+001F）。
+4. **直方图文件仅支持本地路径**：不支持上游的下载逻辑，需通过 `--cache-dir` 提供
+   本地 histogram 文件。
+5. **退出码约定**：参数/构造错误 exit 2，运行期打分错误（如 `ZeroDivisionError`）
+   exit 1；`per-extension` 的 `lang=None` 未暴露为 CLI 选项。
+6. **Slurm env 整数范围**：`NEMO_CURATOR_SLURM_ARRAY_*` 解析复刻 Python `int()` 语法
+   （空白、符号、PEP 515 下划线），但超出 `long long` 范围的值按
+   "must contain an integer" 拒绝（Python int 为任意精度）。
+7. **cosmos-xenna `PipelineConfig.logging_interval_s`**：上游注解为 float 但默认值是 int
+   `60`（渲染为 "60" 而非 "60.0"），本端口用 `long long` 表示，小数日志间隔不可用。
+   另 `PipelineSpec.__str__` 的 `serving_queues` 恒渲染为 None（非 None 值会嵌入
+   multiprocessing.Queue 的内存地址 repr，本身不确定）。
+8. **modules 排序**：`DocumentJoiner` 的 segment_id 排序为稳定排序；上游 pandas
+   `sort_values` 默认 quicksort，同一文档内重复 segment_id 的顺序可能不同（parity
+   用例不含重复 segment_id）。groupby 的 document_id 要求同构键（上游对混合类型键
+   抛 TypeError）。
+9. **`constants.py` POSIX 类表**：从本机 `regex` 模块（2025.11.3）枚举生成，
+   Unicode 版本跟随该模块而非 CPython 3.10 的 Unicode 13。
+10. **`DocumentJoiner` 的 `.astype(str)`**：null 一律渲染 "None"（对象列语义）；
+    `ChunkMergeStage` 已按 pandas dtype 推断复刻（数值列 null→"nan"），joiner 未回溯该规则。
+
+## 目录结构（镜像上游 nemo_curator 包布局）
+
+```
+include/curator/                     公共头文件，目录与上游包模块一一对应
+├── python_semantics.h               CPython 3.10 Unicode 语义公共工具
+├── pipeline.h                       管道阶段基础设施
+├── stages/
+│   ├── text/
+│   │   ├── filters/                 ← stages/text/filters/
+│   │   │   ├── doc_filter.h         DocumentFilter（doc_filter.py）
+│   │   │   ├── score_filter.h       Score/ScoreFilter/stages::{Score,Filter}（score_filter.py）
+│   │   │   ├── heuristic.h          string.py + repetition.py 启发式过滤器
+│   │   │   ├── code.h               code.py 纯过滤器（num_lines/xml_header/alpha）
+│   │   │   ├── per_extension.h      PerExtensionFilter
+│   │   │   └── histogram.h          HistogramFilter
+│   │   ├── modifiers/               ← stages/text/modifiers/
+│   │   │   ├── doc_modifier.h       DocumentModifier
+│   │   │   ├── modifier.h           Modify 字段归一化/校验（modifier.py 纯逻辑）
+│   │   │   ├── string.h             line/quotation/url/markdown remover、slicer、newline_normalizer
+│   │   │   ├── c4.h                 BoilerPlateStringModifier
+│   │   │   └── fasttext_label.h     FastTextLabelModifier
+│   │   ├── modules.h                DocumentSplitter/DocumentJoiner/AddId（modules/*.py）
+│   │   ├── text_utils.h             get_paragraphs/get_ngrams/get_words 等（utils/text_utils.py）
+│   │   ├── constants.h              utils/constants.py 数据与正则匹配行为
+│   │   └── io/jsonl.h               JSONL 读写（io/reader.py、writer.py）
+│   │       └── writer/utils.h       batched()（io/writer/utils.py）
+│   ├── math/
+│   │   ├── download/mime_types.h    math/download/mime_types.py MIME 集合
+│   │   └── modifiers/merge_chunks.h ChunkMergeStage（math/modifiers/merge_chunks.py）
+│   ├── interleaved/
+│   │   ├── utils/constants.h        默认扩展名元组（interleaved/utils/constants.py）
+│   │   ├── utils/validation_utils.h resolve_storage_options / validate_and_project_source_fields
+│   │   └── filter/image_to_text_ratio.h  图文比 keep-mask（image_to_text_ratio_filter.py）
+│   ├── synthetic/
+│   │   ├── nemotron_cc/prompts.h    Nemotron-CC prompt 常量（prompts.py）
+│   │   └── omni/utils/conversation.h ConversationSample to_dict/from_dict（conversation.py）
+│   ├── detail/fragments.h           raw-JSON-fragment 共享 helper（Python 语义）
+│   ├── deduplication/exact_dedup.h  ← stages/deduplication/exact
+│   └── deduplication/fuzzy/utils.h  fuzzy-dedup 保留列名（fuzzy/utils.py）
+├── core/
+│   ├── constants.h                  Ray/Serve 默认端口与超时（core/constants.py）
+│   └── serve/constants.h            子进程/placement 超时与运行环境 fragment
+├── metrics/constants.h              Prometheus/Grafana 模板与端口常量（metrics/constants.py）
+├── tasks/                           ← tasks/
+│   ├── document.h                   DocumentBatch（document.py）
+│   ├── interleaved.h                source_ref 定位器（interleaved.py）
+│   └── video.h                      Clip/ClipStats/Video 纯逻辑（video.py）
+├── eval/llm_judge.h                 ← eval/llm_judge/workflow.py _keep_judge_score
+├── backends/                        ← backends/
+│   ├── base.h                       BaseExecutor/BaseStageAdapter（base.py 纯逻辑）
+│   ├── utils.h                      merge_executor_configs/worker sizing 校验（utils.py 纯逻辑）
+│   ├── slurm_array.h                SlurmArrayConfig/分片/resolve/重试规划（slurm_array.py 纯逻辑）
+│   ├── local.h                      本地顺序执行器（port-local，CLI 使用；上游无对应模块）
+│   ├── ray_actor_pool/              ← ray_actor_pool/
+│   │   ├── utils.h                  actor 数资源计算（utils.py 纯逻辑）
+│   │   └── executor.h               _parse_runtime_env/_get_actor_options/_get_stage_spec/_generate_task_batches
+│   ├── ray_data/                    ← ray_data/
+│   │   ├── utils.h                  ActorPoolStrategy 参数选择 + is_actor_stage
+│   │   └── diagnostics.h            format_logfmt_event/execution_resource_fields
+│   ├── internal/raft/               ← internal/raft/
+│   │   └── ray_comms.h              validate_nccl_root_location
+│   └── xenna/                       ← xenna/
+│       ├── executor.h               默认配置/阶段 sizing 校验（executor.py 纯逻辑）
+│       └── adapter.h                CuratorRuntimeEnv/stage_batch_size/env_info（adapter.py 纯逻辑）
+├── third_party/                     第三方上游包（cosmos-xenna v0.2.0）
+│   └── cosmos_xenna/                ← cosmos_xenna/（纯逻辑移植，namespace private_ 对应 private/）
+│       ├── utils/approx.h           float_eq/gt/lt/gte/lte/is_almost_whole
+│       └── pipelines/private/       StageSpec/PipelineConfig/PipelineSpec 格式化、
+│           ├── specs.h              make_actor_pool_stage_from_stage_spec 纯逻辑
+│           └── resources.h          CUDA_VISIBLE_DEVICES 解析/GPU 过滤/资源池/env 互转
+└── utils/                           ← utils/
+    ├── hash_utils.h                 get_deterministic_hash
+    ├── grouping.h                   split_by_chunk_size / split_into_n_chunks / pairwise
+    ├── file_utils.h                 纯字符串文件工具
+    ├── prompts.h                    prompt 模板常量（prompts.py，AST 生成）
+    ├── column_utils.h               resolve_filename_column（column_utils.py）
+    ├── decoder_utils.h              find_closest_indices（decoder_utils.py）
+    └── writer_utils.h               JsonEncoderCustom UUID 分支（writer_utils.py）
+├── tasks/file_group.h               FileGroupTask 确定性 id（file_group.py）
+├── tasks/lance.h                    LanceReadTask 确定性 id（lance.py）
+├── tasks/ocr.h                      OCRDenseItem from_dict/join（ocr.py）
+└── stages/text/models/utils.h       format_name_with_suffix + 批字段常量（models/utils.py）
+src/                                 实现，目录与 include/ 镜像
+├── detail/                          私有：Unicode 码表（python_semantics_data.h）、SHA/MD5、
+│                                    启发式数据表（english_heuristic_data.h 等）
+└── main.cc                          curator-cpp CLI
+tests/                               pipeline_test.cc、score_filter_test.cc、cli_test.cmake、
+                                     score_filter_parity.py（差分 parity 驱动）
+upstream/                            vendored 上游参考源码（逐字节一致；parity 优先加载此副本，
+                                     存在上游检出时校验无漂移）
+├── nemo_curator/backends/xenna/     adapter.py / executor.py / __init__.py（自 Curator@0bbc562c 拷贝）
+└── cosmos_xenna/                    utils/{approx,verbosity}.py、
+                                     pipelines/private/{specs,resources}.py（自 cosmos-xenna v0.2.0
+                                     (tag 9c92a674，即 Curator pyproject 钉死的版本) 拷贝，逐字节
+                                     sha256 清单内嵌于 parity，漂移即失败）
+```
+
+未移植的上游模块（models、metrics、fuzzy dedup、分布式执行后端等）无对应头文件，
+原因见上方"模块覆盖"矩阵。
+# curator-cpp
