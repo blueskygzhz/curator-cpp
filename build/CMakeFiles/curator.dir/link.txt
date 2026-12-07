@@ -1,2 +1,0 @@
-/usr/bin/ar qc libcurator.a CMakeFiles/curator.dir/src/exact_dedup.cc.o CMakeFiles/curator.dir/src/jsonl.cc.o CMakeFiles/curator.dir/src/pipeline.cc.o CMakeFiles/curator.dir/src/score_filter.cc.o
-/usr/bin/ranlib libcurator.a

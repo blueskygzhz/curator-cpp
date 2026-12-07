@@ -1,5 +1,0 @@
-curator.pipeline 16 0.000186041
-curator.cli 16 0.00225318
-curator.score_filter 13 0.000129801
-curator.score_filter_parity 12 0.0752405
----
