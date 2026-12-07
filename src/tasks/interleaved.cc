@@ -3,8 +3,11 @@
 #include "curator/tasks/interleaved.h"
 
 #include "curator/python_semantics.h"
+#include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/io/jsonl.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <stdexcept>
 
@@ -123,33 +126,49 @@ long long python_int_coerce(const std::string& fragment) {
             end = start;
         }
         std::string window = text.substr(begin, end - begin);
+        // Python int(): optional sign, Unicode decimal digits (Nd), and PEP 515
+        // underscores between digits. Python ints are arbitrary precision; the port
+        // rejects values beyond long long instead of overflowing.
+        std::size_t i = 0;
         bool negative = false;
-        if (!window.empty() && (window[0] == '+' || window[0] == '-')) {
-            negative = window[0] == '-';
-            window.erase(window.begin());
+        if (i < window.size() && (window[i] == '+' || window[i] == '-')) {
+            negative = window[i] == '-';
+            ++i;
         }
-        std::string digits;
-        for (std::size_t i = 0; i < window.size(); ++i) {
-            const char c = window[i];
-            if (c == '_') {
-                if (i == 0 || i + 1 == window.size() || window[i - 1] == '_' || window[i + 1] == '_') {
+        const unsigned long long limit =
+            static_cast<unsigned long long>(LLONG_MAX) + (negative ? 1ULL : 0ULL);
+        unsigned long long value = 0;
+        bool prev_digit = false;
+        bool any_digit = false;
+        for (; i < window.size();) {
+            const unsigned code = next_utf8_code_point(window, i);
+            const int digit = python_decimal_value(code);
+            if (digit >= 0) {
+                const unsigned u = static_cast<unsigned>(digit);
+                if (value > (limit - u) / 10ULL) {
+                    throw std::invalid_argument("int() result exceeds 64 bits");
+                }
+                value = value * 10ULL + u;
+                prev_digit = true;
+                any_digit = true;
+            } else if (code == '_') {
+                if (!prev_digit) {
                     throw std::invalid_argument("invalid literal for int()");
                 }
-                continue;
-            }
-            if (c < '0' || c > '9') {
+                prev_digit = false;
+            } else {
                 throw std::invalid_argument("invalid literal for int()");
             }
-            digits.push_back(c);
         }
-        if (digits.empty()) {
+        if (!any_digit || !prev_digit) {
             throw std::invalid_argument("invalid literal for int()");
         }
-        long long value = 0;
-        for (const char c : digits) {
-            value = value * 10 + (c - '0');
+        if (negative) {
+            return value == static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+                       ? LLONG_MIN
+                       : -static_cast<long long>(value);
         }
-        return negative ? -value : value;
+        return static_cast<long long>(value);
     }
     if (fragment == "true") {
         return 1;
@@ -162,12 +181,18 @@ long long python_int_coerce(const std::string& fragment) {
     }
     // Numeric: strtoll for integers, truncation toward zero for floats.
     char* end_ptr = nullptr;
+    errno = 0;
     const long long as_int = std::strtoll(fragment.c_str(), &end_ptr, 10);
-    if (end_ptr != nullptr && *end_ptr == '\0') {
+    if (end_ptr != nullptr && *end_ptr == '\0' && errno != ERANGE) {
         return as_int;
     }
     const double as_double = std::strtod(fragment.c_str(), &end_ptr);
     if (end_ptr != nullptr && *end_ptr == '\0') {
+        // int(float) truncates toward zero; out-of-range conversion is UB in C++,
+        // while Python produces an arbitrary-precision integer.
+        if (as_double >= 9.3e18 || as_double <= -9.3e18) {
+            throw std::invalid_argument("int() result exceeds 64 bits");
+        }
         return static_cast<long long>(as_double);  // C++99 truncation matches int(float).
     }
     throw std::invalid_argument("invalid literal for int()");
@@ -193,40 +218,27 @@ std::string build_source_ref(const SourceRef& ref) {
     return out;
 }
 
-// str() of a scalar JSON fragment for the string locator fields: numbers keep their JSON
-// spelling (str(1.5) == "1.5"), true/false become "True"/"False"; null leaves the field unset.
+// str() of a JSON value for the string locator fields: numbers render like Python
+// (str(1e3) == "1000.0"), true/false become "True"/"False", containers their repr;
+// null leaves the field unset.
 static bool coerce_string_field(const std::string& fragment, std::string& out) {
     if (fragment == "null") {
         return false;
     }
-    if (fragment.size() >= 2 && fragment[0] == '"' && fragment.back() == '"') {
-        out = decode_json_string(fragment);
-        return true;
-    }
-    if (fragment == "true") {
-        out = "True";
-        return true;
-    }
-    if (fragment == "false") {
-        out = "False";
-        return true;
-    }
-    const char first = fragment.empty() ? '\0' : fragment[0];
-    if (first == '{' || first == '[') {
-        throw std::invalid_argument("str() of non-scalar source_ref field");
-    }
-    out = fragment;
+    out = detail::fragment_to_py_str(fragment);
     return true;
 }
 
 SourceRef parse_source_ref(const std::string& text) {
     SourceRef ref;
     if (text.empty()) {
+        // None / NaN / "" map to the all-null locator upstream.
         return ref;
     }
     const std::size_t first = text.find_first_not_of(" \t\n\r");
     if (first == std::string::npos) {
-        return ref;
+        // json.loads(" ") raises: only the empty string maps to null.
+        throw std::invalid_argument("Expecting value: line 1 column 1 (char 0)");
     }
     if (text[first] != '{') {
         throw std::invalid_argument("source_ref must decode to a JSON object");

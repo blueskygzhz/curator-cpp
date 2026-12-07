@@ -7,6 +7,7 @@
 #include "curator/stages/text/io/jsonl.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -71,8 +72,15 @@ Value parse_value(const std::string& fragment) {
         integer_syntax = fragment[i] >= '0' && fragment[i] <= '9';
     }
     if (integer_syntax) {
+        errno = 0;
+        const long long parsed = std::strtoll(fragment.c_str(), nullptr, 10);
+        if (errno == ERANGE) {
+            // Python ints are arbitrary precision; the port cannot represent values
+            // beyond long long (silently clamping would equate distinct scores).
+            throw std::invalid_argument("integer score exceeds 64 bits: " + fragment);
+        }
         value.kind = Value::Int;
-        value.integer = std::strtoll(fragment.c_str(), nullptr, 10);
+        value.integer = parsed;
         return value;
     }
     char* end = nullptr;

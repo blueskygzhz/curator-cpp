@@ -15,17 +15,23 @@ namespace curator {
 // values exactly.
 //
 // Documented deviations:
-//   - bbox elements must decode to integers; upstream keeps arbitrary values and
-//     would only fail later in join's min/max, so non-integer bboxes throw here;
+//   - bbox keeps at most 4 raw elements (upstream keeps arbitrary lists and only
+//     fails in join on a bad shape); non-numeric coordinates throw here;
 //   - text_content uses Python truthiness of the decoded value ("" for null,
 //     false, numeric zero, and empty containers).
 
+struct OcrCoord {
+    std::string fragment = "0";  // raw JSON spelling, rendered as-is.
+    double value = 0.0;          // parsed for join's min/max.
+    bool is_int = true;
+};
+
 struct OCRDenseItem {
-    long long bbox[4] = {0, 0, 0, 0};
+    OcrCoord bbox[4];
     std::string text_content;
     bool has_quad = false;
     std::string quad;  // raw JSON fragment.
-    bool valid = true;
+    std::string valid_fragment = "true";  // raw JSON value; upstream keeps 0/"false" as-is.
     bool has_bbox_match = false;
     std::string bbox_match;  // raw JSON fragment.
     bool has_text_errors = false;
