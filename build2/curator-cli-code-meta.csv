@@ -1,0 +1,5 @@
+extension,language,Include,Alphanum_threshold,Long_line_threshold,Alpha filter
+cpp,c++,1,0.25,100,0.5
+h,c++,0,,,
+py,python,1,,,
+,c++,1,,500,

@@ -1,0 +1,1 @@
+/usr/lib64/ccache/c++ -Wall -Wextra -pedantic-errors -O3 -DNDEBUG "CMakeFiles/curator-score-filter-tests.dir/tests/score_filter_test.cc.o" -o curator-score-filter-tests  libcurator.a

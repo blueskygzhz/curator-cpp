@@ -1,0 +1,1 @@
+/usr/lib64/ccache/c++ -g "CMakeFiles/curator-cpp.dir/src/main.cc.o" -o curator-cpp  libcurator.a
