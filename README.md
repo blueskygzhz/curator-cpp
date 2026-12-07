@@ -29,6 +29,26 @@ PYTHONHASHSEED=42 python3 tests/score_filter_parity.py \
     ./build/curator-cpp ./build/curator-score-filter-tests
 ```
 
+## 在 Ray 上运行（Ray 只做调度）
+
+`tools/ray_driver.py` 把 curator-cpp 挂到 Ray 上：每个输入文件提交一个 Ray task
+运行 curator-cpp 子进程，输出按输入相对路径镜像到输出目录。批语义与单机逐文件
+运行完全一致，因此严格对齐上游的条件是上游以 `files_per_partition=1` 读取
+（一个文件一个 batch）；已与本地 Ray（ray_data executor）做多文件逐字节 shadow
+run 验证一致。
+
+```sh
+python3 tools/ray_driver.py \
+    --curator-cpp ./build/curator-cpp \
+    --input-dir /data/in --input-glob '*.jsonl' --output-dir /data/out \
+    --ray-address auto \
+    -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
+```
+
+`--` 之后是 curator-cpp pipeline 命令（不要传 `--input`，由 driver 按文件注入）。
+失败文件会列出在 stderr 并以非零码退出。
+```
+
 ## 功能覆盖
 
 ### 过滤器（对齐上游 28/35 个 `DocumentFilter`）
