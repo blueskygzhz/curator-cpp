@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -294,6 +295,58 @@ def compare_writer_projection():
         assert result.returncode == 1 and result.stdout == "", result
 
 
+def compare_jsonl_write():
+    # Byte-level parity of the JSONL write path against the pandas to_json rendering
+    # that the upstream JsonlWriter relies on. Nested structures intentionally carry
+    # only strings: numeric normalization inside nested containers is a documented
+    # deviation (pyarrow round-trip cannot be verified on this machine).
+    cases = [
+        [{"a": 1, "b": 2.5, "c": "x/y", "d": None, "e": True, "nested": {"k": "v"},
+          "arr": ["中/😀", "z"]},
+         {"a": 3, "c": None, "d": 0.0, "f": "new", "nested": None, "arr": []},
+         {"a": 4.0, "b": None}],
+        [{"n": value} for value in
+         (0.1, 1 / 3, -0.0, 2.0, 1e16, 1e17, 1e-17, 9007199254740993, -5)],
+        [{"s": "quote\"back\\slash\nnewline\t", "empty": ""},
+         {"s": None, "extra": "only here"}],
+        [{"big": 123456789012345678, "ok": False}, {"big": None}],
+    ]
+    for rows in cases:
+        expected = pd.DataFrame(rows).to_json(lines=True, orient="records", force_ascii=False)
+        result = subprocess.run([sys.argv[2], "pipeline"],
+                                input=encode([{"op": "jsonl-write", "rows": rows}]),
+                                capture_output=True, text=True, encoding="utf-8")
+        assert result.returncode == 0, result.stderr
+        (record,) = records(result.stdout)
+        assert record["lines"] == expected, (rows, record["lines"], expected)
+
+
+def compare_float_format():
+    # Randomized differential parity for the two double formatters: py_float_repr must
+    # match CPython repr(float) (shortest round-trip) and pandas_json_double must match
+    # pandas to_json double rendering, bit-for-bit across magnitudes and signs.
+    rng = random.Random(20261207)
+    values = [0.0, -0.0, 1.0, -1.0, 0.1, 1 / 3, 2.0, 1e16, 1e15, 1e-4, 1e-5, 5e-324,
+              1.7976931348623157e308, 2.2250738585072014e-308, 9007199254740993.0,
+              9007199254740992.0, 1234567890.12345, 1e100, 1e-100, 3.141592653589793,
+              -273.15, 6.02e23, 0.5, 4.9e-324, 2.0**53, 2.0**53 + 2.0]
+    for _ in range(400):
+        values.append(rng.uniform(-1e6, 1e6))
+        values.append(rng.uniform(-1, 1) * float(10 ** rng.randint(-307, 307)))
+        values.append(float(rng.randint(-2**53, 2**53)))
+        values.append(rng.random())
+    rows = [{"op": "float-format", "v": value} for value in values]
+    result = subprocess.run([sys.argv[2], "pipeline"], input=encode(rows),
+                            capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 0, result.stderr
+    got = records(result.stdout)
+    assert len(got) == len(values), (len(got), len(values))
+    for value, record in zip(values, got):
+        assert record["repr"] == repr(value), (value, record["repr"], repr(value))
+        expected = pd.DataFrame([{"x": value}]).to_json(orient="records")
+        assert record["pandas"] == expected[len('[{"x":'):-2], (value, record["pandas"], expected)
+
+
 def compare_heuristic_filters():
     texts = ["", "\u3000", "\b\x00 12٣４", "a,?!\n中🙂", "[⟨⟩]{}（）()", "A.\r\nA\u00a0\n\n中！",
              "a\na\na \n\t\n中", "first\n\nfirst\n\n \n\nfirst\n\n", "\n\nA\n\n\n\nB\n\n",
@@ -489,10 +542,13 @@ def compare_english_filters():
         compare("repeating-duplicate-ngrams", RepeatingDuplicateNGramsFilter(n, 1.0), duplicate_rows,
                 "--ngram-size", str(n), "--max", "1")
     # Upstream resolves ties using set order; the C++ port chooses the first occurrence.
+    # The score column is float64 and to_json renders 10 significant digits.
     tied = cli("--filter", "repeating-top-ngrams", "--max", "1", "--score-field", "score",
                input_data=encode([{"text": "a b bbb"}]))
     assert tied.returncode == 0, tied.stderr
-    assert records(tied.stdout)[0]["score"] == 3 / 7
+    (expected_line,) = pd.DataFrame([{"score": 3 / 7}]).to_json(
+        lines=True, orient="records", force_ascii=False).splitlines()
+    assert records(tied.stdout)[0]["score"] == json.loads(expected_line)["score"]
     invalid = cli("--filter", "repeating-top-ngrams", "--ngram-size", "0", input_data=encode(rows))
     assert invalid.returncode == 2 and not invalid.stdout, invalid
 
@@ -703,10 +759,24 @@ def compare_source_ref():
         got_parsed = {key: record[key] for key in ("path", "member", "byte_offset", "byte_size", "frame_index")}
         assert got_parsed == expected, (source["ref"], got_parsed, expected)
 
+    # int() coercion accepts Unicode decimal digits (category Nd): fullwidth "１２" -> 12.
+    fullwidth = [{"ref": json.dumps({"path": "a", "byte_offset": "１２"})}]
+    result = subprocess.run([sys.argv[2], "source-ref-parse"], input=encode(fullwidth),
+                            capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 0, result.stderr
+    (record,) = records(result.stdout)
+    assert record["byte_offset"] == 12, record
+
     # Non-object JSON must raise like the upstream TypeError.
     result = subprocess.run([sys.argv[2], "source-ref-parse"], input=encode([{"ref": "[1, 2]"}]),
                             capture_output=True, text=True, encoding="utf-8")
     assert result.returncode != 0 and "source_ref must decode to a JSON object" in result.stderr, result
+
+    # A whitespace-only string is not the None/NaN/"" locator upstream: json.loads
+    # raises "Expecting value".
+    result = subprocess.run([sys.argv[2], "source-ref-parse"], input=encode([{"ref": " "}]),
+                            capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode != 0 and "Expecting value: line 1 column 1 (char 0)" in result.stderr, result
 
 
 def compare_judge():
@@ -742,6 +812,78 @@ def compare_judge():
             [{"judge_result": {"q": {"score": 1}}, "score_name": "q", "operator": operator, "expected": 1}]),
             capture_output=True, text=True, encoding="utf-8")
         assert result.returncode != 0 and "Unsupported filter operator" in result.stderr, (operator, result)
+
+
+def compare_video_tasks():
+    # Differential parity for the pure video container logic (tasks/video.py): ClipStats.combine,
+    # Video.fraction/weight/has_metadata.
+    import numpy
+    import pathlib as pathlib_module
+
+    globals()["np"] = numpy
+    globals()["npt"] = numpy.typing
+    globals()["pathlib"] = pathlib_module
+    load_definitions(package_root / "tasks" / "video.py",
+                     "Clip", "ClipStats", "VideoMetadata", "Video")
+
+    zero_stats = {"num_filtered_by_motion": 0, "num_filtered_by_aesthetic": 0, "num_passed": 0,
+                  "num_transcoded": 0, "num_with_embeddings": 0, "num_with_caption": 0,
+                  "num_with_webp": 0, "total_clip_duration": 0.0, "max_clip_duration": 0.0}
+    full_metadata = {"size": 100, "height": 1920, "width": 1080, "framerate": 30.0,
+                     "num_frames": 900, "duration": 600.0, "video_codec": "h264"}
+    rows = [
+        {"num_total_clips": 0, "clip_count": 0, "filtered_clip_count": 0,
+         "size": None, "duration": None, "height": None, "width": None, "framerate": None,
+         "num_frames": None, "video_codec": None, "stats": []},
+        {"num_total_clips": 4, "clip_count": 1, "filtered_clip_count": 1,
+         "size": None, "duration": 600.0, "height": None, "width": None, "framerate": None,
+         "num_frames": None, "video_codec": None,
+         "stats": [zero_stats, {**zero_stats, "num_passed": 2, "num_with_webp": 1,
+                                "total_clip_duration": 3.5, "max_clip_duration": 2.0}]},
+        {"num_total_clips": 3, "clip_count": 1, "filtered_clip_count": 0,
+         "size": 100, "duration": None, "height": None, "width": None, "framerate": None,
+         "num_frames": None, "video_codec": None, "stats": []},
+        {"num_total_clips": 3, "clip_count": 2, "filtered_clip_count": 1,
+         "size": 100, "duration": 300.0, "height": 1920, "width": 1080, "framerate": 30.0,
+         "num_frames": 900, "video_codec": "h264", "stats": [zero_stats]},
+        # has_metadata uses truthiness: a zero framerate counts as missing
+        {"num_total_clips": 2, "clip_count": 2, "filtered_clip_count": 0,
+         "size": 100, "duration": 1.5, "height": 1920, "width": 1080, "framerate": 0.0,
+         "num_frames": 45, "video_codec": "h264",
+         "stats": [{**zero_stats, "num_filtered_by_motion": 1, "num_filtered_by_aesthetic": 2,
+                    "num_transcoded": 3, "num_with_embeddings": 4, "num_with_caption": 5,
+                    "num_with_webp": 6, "total_clip_duration": 10.25, "max_clip_duration": 4.5},
+                   {**zero_stats, "num_passed": 7, "total_clip_duration": 1.25,
+                    "max_clip_duration": 9.5}]},
+    ]
+    def _make_clip(i):
+        return Clip(uuid=uuid.UUID(int=i), source_video="input.mp4", span=(0.0, 1.0))  # noqa: F821
+
+    result = subprocess.run([sys.argv[2], "video"], input=encode(rows),
+                            capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 0, result.stderr
+    for row, record in zip(rows, records(result.stdout)):
+        video = Video(  # noqa: F821 - injected by load_definitions into globals()
+            input_video=pathlib_module.Path("input.mp4"),
+            metadata=VideoMetadata(size=row["size"], height=row["height"], width=row["width"],  # noqa: F821
+                                   framerate=row["framerate"], num_frames=row["num_frames"],
+                                   duration=row["duration"], video_codec=row["video_codec"]),
+            clips=[_make_clip(i) for i in range(row["clip_count"])],
+            filtered_clips=[_make_clip(i) for i in range(row["filtered_clip_count"])],
+            num_total_clips=row["num_total_clips"])
+        assert record["fraction"] == repr(video.fraction), (row, record)
+        try:
+            expected_weight = video.weight
+            assert record["weight"] == expected_weight, (row, record, expected_weight)
+            assert record["weight_error"] == "", (row, record)
+        except ValueError as error:
+            assert record["weight"] is None, (row, record)
+            assert record["weight_error"] == str(error), (row, record, str(error))
+        assert record["has_metadata"] == video.has_metadata(), (row, record)
+        stats = ClipStats()  # noqa: F821
+        for fields in row["stats"]:
+            stats.combine(ClipStats(**fields))  # noqa: F821
+        assert record["stats"] == {**vars(stats)}, (row, record, vars(stats))
 
 
 def compare_utils():
@@ -1482,6 +1624,25 @@ def compare_portable_backends():
          "merged_cfg": {"runtime_env": {"env_vars": {"A": "1"}}}, "spec_keys": []},
         {"base": None, "override": None, "existing": {},
          "merged_cfg": {"runtime_env": {"env_vars": {"A": "1"}}}, "spec_keys": []},
+        # Values compare with Python semantics: 1 vs 1.0, True vs 1, objects differing only
+        # in key order, and equal arrays are not overrides; differing numbers, object
+        # values, and reordered arrays are.
+        {"base": None, "override": None,
+         "existing": {"runtime_env": {"env_vars": {"N": 1, "B": True, "O": {"x": 1, "y": 2},
+                                                 "A": [1, 2], "S": "same",
+                                                 "P": 9007199254740992}}},
+         "merged_cfg": {"runtime_env": {"env_vars": {"N": 1.0, "B": 1, "O": {"y": 2, "x": 1},
+                                                     "A": [1, 2], "S": "same",
+                                                     "P": 9007199254740992.0}}},
+         "spec_keys": []},
+        {"base": None, "override": None,
+         "existing": {"runtime_env": {"env_vars": {"N": 1, "O": {"x": 1, "y": 2}, "A": [1, 2],
+                                                 "Q'S": "a", "中": "x", "ZW\u200bSP": "a",
+                                                 "P": 9007199254740993}}},
+         "merged_cfg": {"runtime_env": {"env_vars": {"N": 2, "O": {"y": 2, "x": 3}, "A": [2, 1],
+                                                     "Q'S": "b", "中": "x", "ZW\u200bSP": "b",
+                                                     "P": 9007199254740992.0}}},
+         "spec_keys": []},
     ]
     for row in backend_utils_rows:
         run_backend_utils(row)
@@ -1995,6 +2156,12 @@ def compare_portable_backends():
          "prefix": "p", "res": None},
         {"event": "e2", "fields": [["q", "str", 'a"b']], "prefix": "used",
          "res": [1.5, 0.0, 1024.0, None]},
+        # json.dumps(ensure_ascii=True) quoting: '/' stays bare, non-ASCII becomes \uXXXX
+        # escapes, and spaces/quotes force the value into quotes.
+        {"event": "e/v 中", "fields": [["path", "str", "a/b/c"], ["msg", "str", "héllo/中😀"],
+                                      ["esc", "str", 'q"=\n'], ["plain", "str", "x"],
+                                      ["ctl", "str", "a\x7f\x0b b"]],
+         "prefix": "p2", "res": None},
     ]
     for row in diagnostics_rows:
         run_diagnostics(row)
@@ -2140,7 +2307,7 @@ def compare_portable_backends():
         try:
             executor.execute([stage])
             spec_error = None
-        except ValueError as err:
+        except (ValueError, TypeError) as err:
             spec_error = str(err)
         assert (record["spec_error"] == "") == (spec_error is None), (row, record)
         got = record["sizing"]
@@ -2198,6 +2365,14 @@ def compare_portable_backends():
         {"ignore_head_node": False, "config": None, "key": "logging_interval",
          "spec": {"num_workers_per_node": 0},
          "has_num_workers": False, "num_workers": None, "method_nwpn": -1.0, "stage_name": "s"},
+        # A null spec entry is treated as unset, like upstream validate_num_workers_per_node(None).
+        {"ignore_head_node": False, "config": None, "key": "logging_interval",
+         "spec": {"num_workers_per_node": None},
+         "has_num_workers": False, "num_workers": None, "method_nwpn": None, "stage_name": "s"},
+        # A non-numeric spec entry raises the upstream TypeError.
+        {"ignore_head_node": False, "config": None, "key": "logging_interval",
+         "spec": {"num_workers_per_node": "2"},
+         "has_num_workers": False, "num_workers": None, "method_nwpn": None, "stage_name": "s"},
     ]
     for row in xenna_executor_rows:
         run_xenna_executor(row)
@@ -2685,6 +2860,13 @@ def compare_cosmos_xenna():
               "worker_max_lifetime_m": 20, "over_provision_factor": 1.5, **ALL_NONE},
              {"class_name": "StageB", "resources": "r-b", **ALL_NONE},
          ]},
+        # logging_interval_s keeps its int/float spelling in the repr (60 vs 60.0 vs 60.5)
+        {"config": {"logging_interval_s": 60.5},
+         "job_info": None,
+         "stages": [{"class_name": "S", "resources": "r", **ALL_NONE}]},
+        {"config": {"logging_interval_s": 60.0},
+         "job_info": None,
+         "stages": [{"class_name": "S", "resources": "r", **ALL_NONE}]},
     ]
     spec_str_records = run_cpp([{"op": "cosmos-specs", "kind": "spec-str", **row}
                                 for row in spec_str_rows])
@@ -2754,6 +2936,9 @@ def compare_cosmos_xenna():
         "3B7C8A10-1234-5678-9ABC-DEF012345678", "{3b7c8a10-1234-5678-9abc-def012345678}",
         "urn:uuid:3b7c8a10-1234-5678-9abc-def012345678", "0x" + U2.replace("-", "")[:30],
         "-" + U2.replace("-", "")[:31], "1_0", "+2", "-1", "0,x", "0,,3", "GPU-", "GPU-,0",
+        # int() accepts Unicode Nd digits and rejects hex spellings; "0x1A" falls
+        # through int and uuid to a short-prefix token.
+        "٣４", "0x1A",
     ]
     parse_cvd_records = run_cpp([{"op": "cosmos-resources", "kind": "parse-cvd", "cvd": cvd}
                                  for cvd in parse_cvd_rows])
@@ -3041,6 +3226,12 @@ def compare_stages_text_modules():
         {**joiner_base, "columns": ["id", "text", "segment_id"],
          "rows": [{"id": "b", "text": "x", "segment_id": 0},
                   {"id": "a", "text": "y", "segment_id": 0}]},
+        # mixed int/float ids compare exactly at the 2^53 boundary: the float
+        # 9007199254740992.0 sorts before the int 9007199254740993 even though both
+        # collapse to the same double (input is deliberately in reverse order)
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": 9007199254740993, "text": "x", "segment_id": 0},
+                  {"id": 9007199254740992.0, "text": "y", "segment_id": 0}]},
         # keep the segment id column
         {**joiner_base, "drop": False, "columns": ["id", "text", "segment_id"],
          "rows": [{"id": 1, "text": "a", "segment_id": 0},
@@ -3075,6 +3266,43 @@ def compare_stages_text_modules():
         {**joiner_base, "has_max_length": True, "max_length": 5, "has_length_field": True,
          "length_field": "len", "columns": ["id", "text", "segment_id", "len"],
          "rows": [{"id": 1, "text": None, "segment_id": 0, "len": 2}]},
+        # numeric text column: pandas float dtype renders nulls "nan" via astype(str)
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": 1, "text": 1.5, "segment_id": 0},
+                  {"id": 1, "text": None, "segment_id": 1}]},
+        # int text column promotes to float64 with NaN: ints render as "5.0"
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": 1, "text": 5, "segment_id": 0},
+                  {"id": 1, "text": None, "segment_id": 1}]},
+        # string segment ids sort lexicographically (homogeneous keys)
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": 1, "text": "c", "segment_id": "b"},
+                  {"id": 1, "text": "a", "segment_id": "A"},
+                  {"id": 1, "text": "b", "segment_id": "a"}]},
+        # groupby dropna: rows with a missing/null document id are dropped
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": None, "text": "x", "segment_id": 0},
+                  {"id": 1, "text": "a", "segment_id": 0},
+                  {"id": None, "text": "y", "segment_id": 1},
+                  {"id": 1, "text": "b", "segment_id": 1}]},
+        # groupby orders mixed-type keys without raising: numbers first, then strings
+        {**joiner_base, "columns": ["id", "text", "segment_id"],
+         "rows": [{"id": "a", "text": "x", "segment_id": 0},
+                  {"id": 1, "text": "y", "segment_id": 1}]},
+        # pandas "first" aggregation: the first non-null value wins over a leading null
+        {**joiner_base, "columns": ["id", "text", "segment_id", "meta"],
+         "rows": [{"id": 1, "text": "a", "segment_id": 0, "meta": None},
+                  {"id": 1, "text": "b", "segment_id": 1, "meta": "m"}]},
+        # max_length path commits a lone non-string text as its raw value
+        {**joiner_base, "has_max_length": True, "max_length": 100, "has_length_field": True,
+         "length_field": "len", "columns": ["id", "text", "segment_id", "len"],
+         "rows": [{"id": 1, "text": 5, "segment_id": 0, "len": 2}]},
+        # a null length is NaN upstream: the proposal never fits, so the segment
+        # commits alone with a null length
+        {**joiner_base, "has_max_length": True, "max_length": 100, "has_length_field": True,
+         "length_field": "len", "columns": ["id", "text", "segment_id", "len"],
+         "rows": [{"id": 1, "text": "a", "segment_id": 0, "len": None},
+                  {"id": 1, "text": "b", "segment_id": 1, "len": 2}]},
     ]
     joiner_records = run_cpp([{"op": "document-joiner", **case} for case in joiner_cases])
     for case, record in zip(joiner_cases, joiner_records):
@@ -3107,6 +3335,29 @@ def compare_stages_text_modules():
           "rows": [{"id": 1, "text": "a", "segment_id": 0, "len": 2},
                    {"id": 1, "text": None, "segment_id": 1, "len": 2}]},
          "unsupported operand type(s) for +: 'str' and 'NoneType'"),
+        # single-column sort_values(segment_id) raises on mixed-type segment ids,
+        # listing the later element's type first (numpy comparison order)
+        ({**joiner_base, "columns": ["id", "text", "segment_id"],
+          "rows": [{"id": 1, "text": "x", "segment_id": "a"},
+                   {"id": 1, "text": "y", "segment_id": 1}]},
+         "'<' not supported between instances of 'int' and 'str'"),
+        # missing columns raise pandas KeyError (str(KeyError) is the field repr);
+        # sort_values(segment_id) is touched before groupby(document_id)
+        ({**joiner_base, "columns": ["id", "text"],
+          "rows": [{"id": 1, "text": "a"}]}, "'segment_id'"),
+        ({**joiner_base, "columns": ["text", "segment_id"],
+          "rows": [{"text": "a", "segment_id": 0}]}, "'id'"),
+        ({**joiner_base, "columns": ["id", "segment_id"],
+          "rows": [{"id": 1, "segment_id": 0}]}, "'text'"),
+        ({**joiner_base, "has_max_length": True, "max_length": 100, "has_length_field": True,
+          "length_field": "len", "columns": ["id", "text", "segment_id"],
+          "rows": [{"id": 1, "text": "a", "segment_id": 0}]}, "'len'"),
+        # concatenating a non-string accumulator text raises the Python TypeError
+        ({**joiner_base, "has_max_length": True, "max_length": 100, "has_length_field": True,
+          "length_field": "len", "columns": ["id", "text", "segment_id", "len"],
+          "rows": [{"id": 1, "text": 5, "segment_id": 0, "len": 2},
+                   {"id": 1, "text": "b", "segment_id": 1, "len": 2}]},
+         "unsupported operand type(s) for +: 'int' and 'str'"),
     ]
     joiner_error_records = run_cpp([{"op": "document-joiner", **case}
                                     for case, _ in joiner_error_cases])
@@ -3556,6 +3807,10 @@ def compare_stages_remaining():
         json.dumps({"conversation": [{"fragments": [{"t": "pdf", "value": "a"}]}]}),
         json.dumps({"conversation": [{"fragments": [{"t": "image", "value": "a", "extra": 1}]}]}),
         json.dumps({"conversation": [{"fragments": [{"t": "video"}]}]}),
+        # Multiple unknown kwargs: upstream reports the insertion-order first key,
+        # not the sorted-map first.
+        json.dumps({"conversation": [
+            {"fragments": [{"t": "image", "value": "a", "zzz": 1, "aaa": 2}]}]}),
     ]
     got = run_cpp([{"op": "conversation-roundtrip", "sample": text} for text in bad_samples])
     for text, record in zip(bad_samples, got):
@@ -3651,6 +3906,10 @@ def compare_stages_remaining():
         ([{"modality": "image", "text_content": None}, {"modality": "text", "text_content": "a b"}], 5.0, 6.0),
         ([{"sample_id": "a", "modality": "image", "text_content": None},
           {"sample_id": "a", "modality": "text", "text_content": None}], 0.0, 0.0),
+        # numerically equal sample ids (5 and 5.0) are one pandas group
+        ([{"sample_id": 5, "modality": "image", "text_content": None},
+          {"sample_id": 5.0, "modality": "text", "text_content": "one two three four"}],
+         0.1, 0.5),
     ]
     ratio_rows = []
     for rows, min_ratio, max_ratio in ratio_cases:
@@ -3664,6 +3923,13 @@ def compare_stages_remaining():
                            max_ratio=float("inf") if max_ratio is None else max_ratio)
         expected = [bool(v) for v in stage.content_keep_mask(None, frame)]
         assert record["keep"] == expected, (rows, record)
+
+    # the per-group group["modality"] access raises KeyError when the column is absent
+    (record,) = run_cpp([{"op": "image-text-ratio",
+                          "rows": [{"sample_id": "a", "text_content": None}],
+                          "columns": ["sample_id", "text_content"],
+                          "min": 0.1, "max": 0.5}])
+    assert record["error"] == "'modality'", record
 
     # ---- math/modifiers/merge_chunks.py ----
     merge_ns = load_nodes(
@@ -3715,6 +3981,38 @@ def compare_stages_remaining():
          "rows": [{"cleaned_text": "NO USEFUL CONTENT", "url": "u1", "chunk_id": 0}]},
         # empty input
         {"kwargs": {}, "columns": ["cleaned_text", "url"], "rows": []},
+        # pandas groupby dropna: a null groupby key row is dropped entirely
+        {"kwargs": {}, "columns": ["cleaned_text", "url", "chunk_id"],
+         "rows": [{"cleaned_text": "keep", "url": None, "chunk_id": 0},
+                  {"cleaned_text": "a", "url": "u1", "chunk_id": 0},
+                  {"cleaned_text": "b", "url": "u1", "chunk_id": 1}]},
+        # a null in a FILTERED row still types the whole column: int sums render
+        # as float64 ("15.0") because dtype is fixed before any filtering
+        {"kwargs": {}, "columns": ["cleaned_text", "url", "chunk_id", "num_generated_tokens"],
+         "rows": [
+             {"cleaned_text": "a", "url": "u1", "chunk_id": 0, "num_generated_tokens": 5},
+             {"cleaned_text": "b", "url": "u1", "chunk_id": 1, "num_generated_tokens": 10},
+             {"cleaned_text": "NO USEFUL CONTENT", "url": "u9", "chunk_id": 0,
+              "num_generated_tokens": None}]},
+        # bool sum columns count the True values
+        {"kwargs": {"sum_columns": ["flag"]},
+         "columns": ["cleaned_text", "url", "chunk_id", "flag"],
+         "rows": [
+             {"cleaned_text": "a", "url": "u1", "chunk_id": 0, "flag": True},
+             {"cleaned_text": "b", "url": "u1", "chunk_id": 1, "flag": False}]},
+        # object sum columns concatenate strings; a null-only group sums to 0
+        {"kwargs": {"sum_columns": ["tag"]},
+         "columns": ["cleaned_text", "url", "chunk_id", "tag"],
+         "rows": [
+             {"cleaned_text": "a", "url": "u1", "chunk_id": 0, "tag": "x"},
+             {"cleaned_text": "b", "url": "u1", "chunk_id": 1, "tag": "y"},
+             {"cleaned_text": "c", "url": "u2", "chunk_id": 0, "tag": None}]},
+        # numerically equal keys (5 and 5.0) group together; the float64 key
+        # column renders the key via repr
+        {"kwargs": {}, "columns": ["cleaned_text", "url", "chunk_id"],
+         "rows": [
+             {"cleaned_text": "a", "url": 5, "chunk_id": 0},
+             {"cleaned_text": "b", "url": 5.0, "chunk_id": 1}]},
     ]
     merge_requests = []
     for case in merge_cases:
@@ -3739,6 +4037,33 @@ def compare_stages_remaining():
         stage = ChunkMerge(**kwargs) if kwargs else ChunkMerge()
         result = stage.process(make_batch(case["columns"], case["rows"]))
         assert record["rows"] == df_to_records(result.data), (case, record)
+
+    # Modern pandas multi-column sort_values orders mixed-type keys without raising
+    # (numbers first); covered by running the upstream stage on such a batch below.
+    mixed_sort_case = {"kwargs": {}, "columns": ["cleaned_text", "url", "chunk_id"],
+                       "rows": [{"cleaned_text": "a", "url": "u1", "chunk_id": 1},
+                                {"cleaned_text": "b", "url": "u1", "chunk_id": "x"},
+                                {"cleaned_text": "c", "url": 2, "chunk_id": 0}]}
+    got = run_cpp([{"op": "chunk-merge", "text_field": "cleaned_text",
+                    "has_raw_text_field": True, "raw_text_field": "text",
+                    "chunk_id_field": "chunk_id", "groupby": None, "markers": None,
+                    "sums": None, "max_text_length": 900000, "separator": "\n",
+                    "columns": mixed_sort_case["columns"],
+                    "rows": mixed_sort_case["rows"]}])
+    (record,) = got
+    result = ChunkMerge().process(make_batch(mixed_sort_case["columns"],
+                                             mixed_sort_case["rows"]))
+    assert record["rows"] == df_to_records(result.data), (mixed_sort_case, record)
+
+    # missing columns raise pandas KeyError on first touch (text, groupby keys,
+    # then chunk_id)
+    (record,) = run_cpp([{"op": "chunk-merge", "text_field": "cleaned_text",
+                          "has_raw_text_field": True, "raw_text_field": "text",
+                          "chunk_id_field": "chunk_id", "groupby": None, "markers": None,
+                          "sums": None, "max_text_length": 900000, "separator": "\n",
+                          "columns": ["cleaned_text", "url"],
+                          "rows": [{"cleaned_text": "a", "url": "u1"}]}])
+    assert record["error"] == "'chunk_id'", record
 
 
 def compare_final_misc():
@@ -3893,6 +4218,21 @@ def compare_final_misc():
     for paths, record in zip(file_group_cases, got):
         assert record["id"] == upstream_hash(sorted(paths)), (paths, record)
 
+    # ---- fragments.h fragment_to_py_str (pandas .astype(str)) ----
+    # Multi-key objects must render in JSON insertion order (CPython dict repr), not
+    # sorted key order; nested containers exercise the recursive repr path.
+    py_str_cases = [
+        {"b": 1, "a": 2},
+        {"z": {"y": 1, "x": 2}, "a": [True, None, "s"]},
+        [{"y": 1, "x": 2}, 3, {"k": "v"}],
+        {"only": 1},
+        7, 1.5, "text", True, None,
+        [1, [2, {"b": 1, "a": 2}]],
+    ]
+    got = run_cpp([{"op": "fragment-py-str", "value": value} for value in py_str_cases])
+    for value, record in zip(py_str_cases, got):
+        assert record["str"] == str(value), (value, record)
+
     lance_cases = [
         ("s3://bucket/ds.lance", 3, [7, 1, 9]),
         ("ds.lance", 0, []),
@@ -3928,6 +4268,12 @@ def compare_final_misc():
         ([{"bbox_2d": None, "text_content": None}], "|"),
         ([{"bbox_2d": [1, 2, 3, 4], "text_content": 0},
           {"bbox_2d": [0, 9, 5, 9], "text_content": "x", "valid": False}], ""),
+        # float coordinates round-trip; valid keeps its raw value (0, "false");
+        # a dict text_content renders its Python repr
+        ([{"bbox_2d": [1.5, 2, 3, 4], "text_content": "a"}], " "),
+        ([{"bbox_2d": [1, 2, 3, 4], "text_content": "a", "valid": 0},
+          {"bbox_2d": [0, 9, 5, 9], "text_content": "b", "valid": "false"}], " "),
+        ([{"bbox_2d": [1, 2, 3, 4], "text_content": {"a": 1}}], " "),
     ]
     got = run_cpp([{"op": "ocr-item", "items": items, "separator": sep}
                    for items, sep in ocr_cases])
@@ -3994,6 +4340,7 @@ def main():
     compare_stages_remaining()
     compare_final_misc()
     compare_utils()
+    compare_video_tasks()
     compare_source_ref()
     compare_judge()
     compare_histogram()
@@ -4011,6 +4358,8 @@ def main():
     compare_chain()
     compare_split_stages()
     compare_writer_projection()
+    compare_jsonl_write()
+    compare_float_format()
     documents = ["", " ", "\n\n", "\xa0", "tiny", "large", "! ?", "中\u3000a", "e\u0301\x1c🙂",
                  "a\u200bb", "a bb ccc", "é", "abc def abcd", " ".join(["a"] * 50)]
     documents.extend("中" + chr(code) + "a" for code in range(sys.maxunicode + 1) if chr(code).isspace())

@@ -101,7 +101,7 @@ PYTHONHASHSEED=42 python3 tests/score_filter_parity.py \
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | `tasks/interleaved.py` source_ref | 已移植 | `build_source_ref`/`parse_source_ref`（`include/curator/tasks.h`），Python `json.dumps(ensure_ascii=True)` 格式逐字节对齐 |
-| `tasks/video.py` 纯逻辑 | 已移植 | `Clip.duration`、`ClipStats.combine`、`Video.fraction/weight/has_metadata/is_10_bit_color/input_path`；ffmpeg 元数据提取显式拒绝 |
+| `tasks/video.py` 纯逻辑 | 已移植 | `Clip.duration`、`ClipStats.combine`、`Video.fraction/weight/has_metadata/is_10_bit_color/input_path`；ffmpeg 元数据提取显式拒绝；parity 覆盖 combine/fraction/weight/has_metadata（含 framerate=0.0 假值、weight int 0 vs float、duration 缺失报错） |
 | `tasks/*` 容器层 | 不移植 | `DocumentBatch`/`ImageBatch` 等是 pandas/PyArrow 数据框封装，C++ 端口以自有 `DocumentBatch`（JSONL 结构）对应 |
 | `tasks/sentinels.py`、`tasks/utils.py` | 不移植 | 分布式执行框架（Ray executor / resumability）内部构件，无对应执行框架 |
 | `eval/llm_judge/workflow.py` `_keep_judge_score` | 已移植 | `keep_judge_score` + `FilterOperator`（`include/curator/llm_judge.h`），复刻 Python 比较语义（bool/int/float 互比、混合类型 TypeError→False、`in` 的容器/子串/键查找规则） |
@@ -226,10 +226,14 @@ cosmos_xenna 是纯 Python，parity（`compare_cosmos_xenna`）直接 exec vendo
 
 1. **诊断输出到 stderr**（上游部分输出到 stdout）；正常结果仍在 stdout。
 2. **仅支持 UTF-8** 输入解码（上游 Python 为 Unicode 字符串）。
-3. **对齐 CPython 3.10.16**：`str.lower()`（含 Final Sigma）、`repr()`、
+3. **对齐 CPython 3.10.16**：`str.lower()`（含 Final Sigma）、`repr()`（引号选择
+   与可打印性判定完全对齐：ASCII 控制字符 `\xXX`、非 ASCII 不可打印码点按
+   `\xXX`/`\uXXXX`/`\UXXXXXXXX` 转义，依据 Unicode 13.0.0 `str.isprintable` 表）、
    `str.isalpha()`（Unicode 13.0.0 码表）、`int()`/`float()`（Unicode Nd、PEP 515
    下划线、inf/nan、任意精度 `line_max`）、`csv.reader`/`DictReader`（excel dialect、
    field limit 131072、NUL 拒绝）、`str.strip()` 空白集（含 U+001C–U+001F）。
+   孤立代理项（lone surrogate，如 JSON 文本中的 `\udc00`）上游 `json.loads` 可装入
+   str，C++ 按原始码点编码为非规范 UTF-8 字节。
 4. **直方图文件仅支持本地路径**：不支持上游的下载逻辑，需通过 `--cache-dir` 提供
    本地 histogram 文件。
 5. **退出码约定**：参数/构造错误 exit 2，运行期打分错误（如 `ZeroDivisionError`）
@@ -237,24 +241,34 @@ cosmos_xenna 是纯 Python，parity（`compare_cosmos_xenna`）直接 exec vendo
 6. **Slurm env 整数范围**：`NEMO_CURATOR_SLURM_ARRAY_*` 解析复刻 Python `int()` 语法
    （空白、符号、PEP 515 下划线），但超出 `long long` 范围的值按
    "must contain an integer" 拒绝（Python int 为任意精度）。
-7. **cosmos-xenna `PipelineConfig.logging_interval_s`**：上游注解为 float 但默认值是 int
-   `60`（渲染为 "60" 而非 "60.0"），本端口用 `long long` 表示，小数日志间隔不可用。
-   另 `PipelineSpec.__str__` 的 `serving_queues` 恒渲染为 None（非 None 值会嵌入
-   multiprocessing.Queue 的内存地址 repr，本身不确定）。
+7. **`constants.py` POSIX 类表**：从本机 `regex` 模块（2025.11.3）枚举生成，
+   Unicode 版本跟随该模块而非 CPython 3.10 的 Unicode 13。
 8. **modules 排序**：`DocumentJoiner` 的 segment_id 排序为稳定排序；上游 pandas
    `sort_values` 默认 quicksort，同一文档内重复 segment_id 的顺序可能不同（parity
-   用例不含重复 segment_id）。groupby 的 document_id 要求同构键（上游对混合类型键
-   抛 TypeError）。
-9. **`constants.py` POSIX 类表**：从本机 `regex` 模块（2025.11.3）枚举生成，
-   Unicode 版本跟随该模块而非 CPython 3.10 的 Unicode 13。
-10. **`DocumentJoiner` 的 `.astype(str)`**：null 一律渲染 "None"（对象列语义）；
-    `ChunkMergeStage` 已按 pandas dtype 推断复刻（数值列 null→"nan"），joiner 未回溯该规则。
+   用例不含重复 segment_id）。groupby 的 dropna、混合类型键排序（数字在前）与
+   单列混合键 `TypeError` 均已按上游 pandas 行为对齐。
+9. **JSONL 写出浮点格式**：已按 pandas `to_json` 逐字节对齐——列级数字分类（int 列
+   含 null 或 int/float 混合时整列按 float 渲染）、双精度渲染算法
+   （v==0→`0.0`、1e-16<|v|≤1e16 走 `%.10f` 去尾零补 `.0`、否则 `%.10g`），parity 新增
+   `jsonl-write` op 与 `pd.DataFrame(rows).to_json(lines=True, orient="records",
+   force_ascii=False)` 逐字节比对。残留边界：嵌套 struct/list 内的数字不做列级规范化
+   （经 pyarrow 回环，无法在本机验证）。
+10. **RepeatingTopNGramsFilter 平局**：上游 `max(counts, key=...)` 的遍历序来自
+    `set(ngrams)`，受哈希随机化影响、进程间不可复现；端口固定取首次出现最早的
+    n-gram（确定性；同长度 n-gram 的移除计数相同，仅临界命中次数可能不同）。
+11. **异常类型映射**：Python `ValueError`/`TypeError` 统一映射
+    `std::invalid_argument`，`KeyError` 映射 `std::runtime_error` 且消息取
+    `str(KeyError)`（字段 repr，如 `'id'`）。
+12. **llm_judge 整数溢出**：judge 分数超出 int64 时 C++ 抛
+    `integer score exceeds 64 bits: ...` 拒绝；上游 Python `int` 为任意精度（LLM
+    实际返回的分数不会超出 int64，差异仅在构造用例中可见）。
 
 ## 目录结构（镜像上游 nemo_curator 包布局）
 
 ```
 include/curator/                     公共头文件，目录与上游包模块一一对应
 ├── python_semantics.h               CPython 3.10 Unicode 语义公共工具
+├── ordered_map.h                    保插入序的 string map（record/JSON 对象存储，Python dict 语义）
 ├── pipeline.h                       管道阶段基础设施
 ├── stages/
 │   ├── text/

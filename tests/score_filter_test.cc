@@ -8,6 +8,7 @@
 #include "curator/backends/utils.h"
 #include "curator/backends/xenna/adapter.h"
 #include "curator/backends/xenna/executor.h"
+#include "curator/stages/detail/fragments.h"
 #include "curator/eval/llm_judge.h"
 #include "curator/pipeline/pipeline.h"
 #include "curator/pipeline/workflow.h"
@@ -373,6 +374,96 @@ int main(int argc, char** argv) {
             curator::write_jsonl(output, std::cout);
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "video") {
+            curator::DocumentBatch output;
+            output.columns = {"fraction", "weight", "weight_error", "has_metadata", "stats"};
+            const auto input = curator::read_jsonl(std::cin);
+            auto as_int = [](const std::string& fragment) {
+                return std::strtoll(fragment.c_str(), nullptr, 10);
+            };
+            auto as_double = [](const std::string& fragment) {
+                return std::strtod(fragment.c_str(), nullptr);
+            };
+            for (const auto& record : input.records) {
+                curator::Video video("input.mp4");
+                video.num_total_clips = as_int(record.at("num_total_clips"));
+                video.clip_count = static_cast<std::size_t>(as_int(record.at("clip_count")));
+                video.filtered_clip_count =
+                    static_cast<std::size_t>(as_int(record.at("filtered_clip_count")));
+                auto fill_int = [&](const char* key, bool& has, long long& slot) {
+                    if (record.at(key) != "null") {
+                        has = true;
+                        slot = as_int(record.at(key));
+                    }
+                };
+                fill_int("size", video.metadata.has_size, video.metadata.size);
+                fill_int("height", video.metadata.has_height, video.metadata.height);
+                fill_int("width", video.metadata.has_width, video.metadata.width);
+                fill_int("num_frames", video.metadata.has_num_frames, video.metadata.num_frames);
+                if (record.at("duration") != "null") {
+                    video.metadata.has_duration = true;
+                    video.metadata.duration = as_double(record.at("duration"));
+                }
+                if (record.at("framerate") != "null") {
+                    video.metadata.has_framerate = true;
+                    video.metadata.framerate = as_double(record.at("framerate"));
+                }
+                if (record.at("video_codec") != "null") {
+                    video.metadata.video_codec = curator::decode_json_string(record.at("video_codec"));
+                }
+                curator::ClipStats stats;
+                for (const auto& item : curator::decode_json_array(record.at("stats"))) {
+                    const auto fields = curator::decode_json_object(item);
+                    curator::ClipStats other;
+                    other.num_filtered_by_motion =
+                        as_int(fields.at("num_filtered_by_motion"));
+                    other.num_filtered_by_aesthetic =
+                        as_int(fields.at("num_filtered_by_aesthetic"));
+                    other.num_passed = as_int(fields.at("num_passed"));
+                    other.num_transcoded = as_int(fields.at("num_transcoded"));
+                    other.num_with_embeddings =
+                        as_int(fields.at("num_with_embeddings"));
+                    other.num_with_caption = as_int(fields.at("num_with_caption"));
+                    other.num_with_webp = as_int(fields.at("num_with_webp"));
+                    other.total_clip_duration = as_double(fields.at("total_clip_duration"));
+                    other.max_clip_duration = as_double(fields.at("max_clip_duration"));
+                    stats.combine(other);
+                }
+                curator::DocumentBatch::Record out;
+                out["fraction"] = curator::encode_json_string(curator::py_float_repr(video.fraction()));
+                if (video.metadata.has_size) {
+                    try {
+                        out["weight"] = curator::py_float_repr(video.weight());
+                        out["weight_error"] = "\"\"";
+                    } catch (const std::invalid_argument& error) {
+                        out["weight"] = "null";
+                        out["weight_error"] = curator::encode_json_string(error.what());
+                    }
+                } else {
+                    out["weight"] = "0";  // upstream returns the int 0
+                    out["weight_error"] = "\"\"";
+                }
+                out["has_metadata"] = video.has_metadata() ? "true" : "false";
+                std::string s = "{";
+                s += "\"num_filtered_by_motion\":" +
+                     std::to_string(stats.num_filtered_by_motion);
+                s += ",\"num_filtered_by_aesthetic\":" +
+                     std::to_string(stats.num_filtered_by_aesthetic);
+                s += ",\"num_passed\":" + std::to_string(stats.num_passed);
+                s += ",\"num_transcoded\":" + std::to_string(stats.num_transcoded);
+                s += ",\"num_with_embeddings\":" + std::to_string(stats.num_with_embeddings);
+                s += ",\"num_with_caption\":" + std::to_string(stats.num_with_caption);
+                s += ",\"num_with_webp\":" + std::to_string(stats.num_with_webp);
+                s += ",\"total_clip_duration\":" +
+                     curator::py_float_repr(stats.total_clip_duration);
+                s += ",\"max_clip_duration\":" + curator::py_float_repr(stats.max_clip_duration);
+                s.push_back('}');
+                out["stats"] = s;
+                output.records.push_back(out);
+            }
+            curator::write_jsonl(output, std::cout);
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "hash") {
             curator::DocumentBatch output;
             output.columns = {"hash"};
@@ -732,7 +823,29 @@ int main(int argc, char** argv) {
                 const std::string op = json_string(record, "op");
                 curator::DocumentBatch::Record out;
                 try {
-                    if (op == "assign-root") {
+                    if (op == "jsonl-write") {
+                        // Round-trip rows through the production read/write path and expose the
+                        // rendered JSONL text for a byte-level parity check against pandas
+                        // to_json(lines=True, orient="records", force_ascii=False).
+                        std::string text;
+                        for (const auto& raw : curator::decode_json_array(record.at("rows"))) {
+                            text += raw;
+                            text.push_back('\n');
+                        }
+                        std::istringstream rows_input(text);
+                        std::ostringstream rendered;
+                        curator::write_jsonl(curator::read_jsonl(rows_input), rendered);
+                        out["lines"] = curator::encode_json_string(rendered.str());
+                        output.columns = {"lines"};
+                    } else if (op == "float-format") {
+                        // Randomized differential parity: py_float_repr vs repr(float) and
+                        // pandas_json_double vs pandas to_json double rendering.
+                        const double v = number_fragment(record.at("v"));
+                        out["repr"] = curator::encode_json_string(curator::py_float_repr(v));
+                        out["pandas"] =
+                            curator::encode_json_string(curator::detail::pandas_json_double(v));
+                        output.columns = {"repr", "pandas"};
+                    } else if (op == "assign-root") {
                         std::vector<std::unique_ptr<curator::TaskBase>> owned;
                         std::vector<curator::TaskBase*> tasks;
                         for (const auto& item : curator::decode_json_array(record.at("tasks"))) {
@@ -1831,6 +1944,9 @@ int main(int argc, char** argv) {
                         for (const auto& item : curator::decode_json_array(record.at("rows"))) {
                             batch.records.push_back(curator::decode_json_object(item));
                         }
+                        // The upstream counterparts build a pandas DataFrame, which
+                        // unifies numeric column dtypes before the stage runs.
+                        curator::unify_batch_column_types(batch);
                         const auto result = splitter.process(batch, batch.columns);
                         std::string rows = "[";
                         for (std::size_t i = 0; i < result.records.size(); ++i) {
@@ -1863,6 +1979,9 @@ int main(int argc, char** argv) {
                         for (const auto& item : curator::decode_json_array(record.at("rows"))) {
                             batch.records.push_back(curator::decode_json_object(item));
                         }
+                        // The upstream counterparts build a pandas DataFrame, which
+                        // unifies numeric column dtypes before the stage runs.
+                        curator::unify_batch_column_types(batch);
                         const auto result = joiner.process(batch, columns);
                         std::string rows = "[";
                         for (std::size_t i = 0; i < result.records.size(); ++i) {
@@ -2025,6 +2144,9 @@ int main(int argc, char** argv) {
                         for (const auto& item : curator::decode_json_array(record.at("rows"))) {
                             batch.records.push_back(curator::decode_json_object(item));
                         }
+                        // The upstream counterparts build a pandas DataFrame, which
+                        // unifies numeric column dtypes before the stage runs.
+                        curator::unify_batch_column_types(batch);
                         const auto result = stage.process(batch, columns);
                         std::string rows = "[";
                         for (std::size_t i = 0; i < result.records.size(); ++i) {
@@ -2166,6 +2288,12 @@ int main(int argc, char** argv) {
                             json_string(record, "model_identifier"),
                             json_string(record, "suffix")));
                         output.columns = {"name"};
+                    } else if (op == "fragment-py-str") {
+                        // pandas .astype(str) of the decoded JSON value; dict keys must
+                        // render in JSON insertion order (CPython dict repr).
+                        out["str"] = curator::encode_json_string(
+                            curator::detail::fragment_to_py_str(record.at("value")));
+                        output.columns = {"str"};
                     } else if (op == "resolve-filename-column") {
                         const std::string column = curator::resolve_filename_column(
                             record.at("value"), json_string(record, "invalid_repr"));
