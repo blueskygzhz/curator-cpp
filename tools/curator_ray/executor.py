@@ -135,11 +135,19 @@ class CuratorCppRayExecutor:
             raise ValueError(f"no input files found under {input_dir}")
         os.makedirs(output_dir, exist_ok=True)
 
-        plasma_dir = os.path.join(output_dir, ".curator_ray_plasma")
-        os.makedirs(plasma_dir, exist_ok=True)
-        # /dev/shm can be tiny on containers: keep the plasma store small and on disk.
-        ray.init(address=self.ray_address, include_dashboard=False, ignore_reinit_error=True,
-                 object_store_memory=200_000_000, _plasma_directory=plasma_dir)
+        if self.ray_address or os.environ.get("RAY_ADDRESS"):
+            # Joining an existing cluster (e.g. inside a Ray job): the store is
+            # already up; extra store options are rejected in this mode.
+            ray.init(address=self.ray_address or "auto", include_dashboard=False,
+                     ignore_reinit_error=True)
+            plasma_dir = None
+        else:
+            # /dev/shm can be tiny on containers: keep the plasma store small and
+            # on disk.
+            plasma_dir = os.path.join(output_dir, ".curator_ray_plasma")
+            os.makedirs(plasma_dir, exist_ok=True)
+            ray.init(include_dashboard=False, ignore_reinit_error=True,
+                     object_store_memory=200_000_000, _plasma_directory=plasma_dir)
 
         env_vars = self._merged_env_vars()
         futures = []
@@ -149,10 +157,11 @@ class CuratorCppRayExecutor:
                                                  output_file, env_vars, self.verbose))
         results = ray.get(futures)
         ray.shutdown()
-        try:
-            os.rmdir(plasma_dir)
-        except OSError:
-            pass
+        if plasma_dir is not None:
+            try:
+                os.rmdir(plasma_dir)
+            except OSError:
+                pass
 
         failures = [(partition, err) for partition, ok, err, _, _ in results if not ok]
         for partition, err in failures:

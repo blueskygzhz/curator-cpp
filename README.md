@@ -56,6 +56,38 @@ python3 -m curator_ray \
 
 已验证（本地 Ray，ray_data executor 对照）：20 文件 3000 行，`files_per_partition`
 = 1 与 = 3 两种分组下输出逐字节多重集一致；env 覆盖告警文案与上游逐字一致。
+
+### C++ 入口直接提交 Ray（curator-ray）
+
+`build2/curator-ray`（C++11，POSIX socket 手写 HTTP，零外部依赖）是生产入口：
+不经过 Python driver，直接调用 Ray Dashboard 的 Job Submission REST API 提交
+pipeline。Ray 官方 C++ API（libray_api）经实测不可用（2.60 上 local mode 崩溃、
+集群模式 Init 段错误），且要求 C++17，故弃用。
+
+```sh
+ray start --head   # 集群侧（需 token 鉴权，见 ray get-auth-token --generate）
+
+./build2/curator-ray --dashboard http://<head>:8265 \
+    --input-dir /data/in --output-dir /data/out \
+    --files-per-partition 8 --curator-cpp ./build/curator-cpp \
+    --pkg-dir ./tools/curator_ray \
+    -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
+```
+
+三种工件分发模式（`--mode`）：
+
+| 模式 | 语义 | 适用 |
+| --- | --- | --- |
+| `local`（默认） | entrypoint 用绝对路径，无打包 | driver 与集群共享文件系统 |
+| `upload` | staging（二进制+curator_ray 包+配置）打包上传 GCS 作 working_dir | 集群节点无预部署工件 |
+| `remote` | `--working-dir-uri gcs://...` 指向预上传工件 | 工件走对象存储/CI 发布 |
+
+token 鉴权（Ray >= 2.59）：`--token` / `--token-file`（默认
+`~/.ray/auth_token`）。job 状态轮询、失败时自动拉取日志尾部；exit code 与
+job 结果一致。
+
+已验证（本地 head，20 文件 3000 行，files_per_partition=3 对照上游 ray_data
+executor）：local 与 upload 两种模式输出逐字节多重集一致。
 ```
 
 ## 功能覆盖

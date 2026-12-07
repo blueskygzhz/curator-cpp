@@ -71,6 +71,11 @@ target_compile_features(curator PUBLIC cxx_std_11)
 add_executable(curator-cpp src/main.cc)
 target_link_libraries(curator-cpp PRIVATE curator::curator)
 
+# C++ entry point that submits pipelines to a Ray cluster via the dashboard Job
+# Submission HTTP API (POSIX sockets only, no external dependencies).
+add_executable(curator-ray src/ray_job.cc)
+set_target_properties(curator-ray PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
 endif()
