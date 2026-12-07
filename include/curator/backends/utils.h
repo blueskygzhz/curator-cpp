@@ -1,9 +1,10 @@
 #ifndef CURATOR_BACKENDS_UTILS_H
 #define CURATOR_BACKENDS_UTILS_H
 
-#include <map>
 #include <string>
 #include <vector>
+
+#include "curator/ordered_map.h"
 
 namespace curator {
 
@@ -12,15 +13,16 @@ namespace curator {
 // check_total_gpu_capacity, _setup_stage_on_node, execute_setup_on_node) query the Ray runtime
 // and are not ported.
 
-// Executor configs are JSON objects; in this port a config is a sorted map of raw JSON fragments.
-using JsonMap = std::map<std::string, std::string>;
+// Executor configs are JSON objects; in this port a config is an insertion-ordered map of raw
+// JSON fragments (Python dict semantics).
+using JsonMap = OrderedMap;
 
 // merge_executor_configs(): recursive deep merge of nested objects; a nullptr mirrors upstream
 // None (both None yields the empty object). Non-object override values overwrite, as upstream.
 JsonMap merge_executor_configs(const JsonMap* base_config, const JsonMap* override_config);
 
-// overridden_env_vars(): the pure core of warn_on_env_var_override — the sorted env_vars keys
-// whose value changed between the existing and the merged config.
+// overridden_env_vars(): the pure core of warn_on_env_var_override — the sorted env_vars
+// keys whose value changed between the existing and the merged config.
 std::vector<std::string> overridden_env_vars(const JsonMap* existing_config,
                                              const JsonMap* merged_config);
 
