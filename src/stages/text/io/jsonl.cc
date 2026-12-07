@@ -1,10 +1,14 @@
 #include "curator/stages/text/io/jsonl.h"
 
+#include "curator/stages/detail/fragments.h"
 #include "curator/tasks/document.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <istream>
+#include <map>
 #include <ostream>
 #include <stdexcept>
 #include <unordered_set>
@@ -201,10 +205,13 @@ private:
                 } else if (record) {
                     const auto start = pos_;
                     value(depth + 1);
-                    if (!record->emplace(key, line_.substr(start, pos_ - start)).second) {
-                        fail("duplicate object field: " + key);
+                    // pandas/pyarrow keep the last duplicate field; the column list
+                    // records each name once.
+                    const bool is_new = record->find(key) == record->end();
+                    (*record)[key] = line_.substr(start, pos_ - start);
+                    if (is_new) {
+                        columns->push_back(std::move(key));
                     }
-                    columns->push_back(std::move(key));
                 } else {
                     value(depth + 1, out);
                 }
@@ -481,6 +488,8 @@ std::vector<std::string> decode_json_array(const std::string& json) {
     return Parser(json, json).parse_array();
 }
 
+void unify_batch_column_types(DocumentBatch& batch);
+
 namespace {
 
 DocumentBatch parse_batch(std::istream& input) {
@@ -510,6 +519,7 @@ DocumentBatch parse_batch(std::istream& input) {
     if (input.bad() || !input.eof()) {
         throw std::runtime_error("failed to read JSONL input after line " + std::to_string(line_number));
     }
+    unify_batch_column_types(batch);
     return batch;
 }
 
@@ -623,6 +633,85 @@ void write_jsonl(const DocumentBatch& batch, std::ostream& output) {
     write_jsonl(batch, output, batch.columns);
 }
 
+namespace {
+
+// Columns that pandas/pyarrow retype to float64 before to_json: an all-int column
+// with any null (missing key or null value) promotes, as does any column mixing int
+// and float spellings (or an int64-overflowing value); bools, strings, objects and
+// arrays make the column "object" and are never promoted.
+std::unordered_set<std::string> promoted_numeric_columns(const DocumentBatch& batch) {
+    std::map<std::string, int> column_state;  // 0 unknown, 1 clean int, 2 float, 3 other
+    for (const auto& record : batch.records) {
+        for (const auto& column : batch.columns) {
+            int& state = column_state[column];
+            if (state == 3) {
+                continue;
+            }
+            const auto it = record.find(column);
+            const std::string fragment = it == record.end() ? "null" : it->second;
+            if (fragment == "null") {
+                if (state == 0) {
+                    state = 1;
+                }
+                continue;  // nulls only force promotion at render time
+            }
+            if (detail::fragment_is_number(fragment)) {
+                bool overflow = false;
+                if (detail::fragment_is_int(fragment)) {
+                    errno = 0;
+                    std::strtoll(fragment.c_str(), nullptr, 10);
+                    overflow = errno == ERANGE;
+                }
+                if (overflow || !detail::fragment_is_int(fragment) || state == 2) {
+                    state = 2;
+                } else if (state == 0) {
+                    state = 1;
+                }
+            } else {
+                state = 3;
+            }
+        }
+    }
+    const auto column_has_null = [&](const std::string& column) {
+        for (const auto& record : batch.records) {
+            const auto it = record.find(column);
+            if (it == record.end() || it->second == "null") {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::unordered_set<std::string> promoted;
+    for (const auto& entry : column_state) {
+        if (entry.second == 2) {
+            promoted.insert(entry.first);
+        } else if (entry.second == 1 && column_has_null(entry.first)) {
+            promoted.insert(entry.first);
+        }
+    }
+    return promoted;
+}
+
+}  // namespace
+
+// pandas DataFrame dtype inference applied to a decoded batch: numeric columns that
+// would be float64 in pandas (any null or float present) rewrite their int fragments
+// to float spellings (exact double values, pandas rendering), like pd.read_json /
+// pd.DataFrame(records) do before any stage sees the data. Columns pandas keeps as
+// int64, object or bool are untouched.
+void unify_batch_column_types(DocumentBatch& batch) {
+    const std::unordered_set<std::string> promoted = promoted_numeric_columns(batch);
+    for (auto& record : batch.records) {
+        for (const auto& column : promoted) {
+            const auto it = record.find(column);
+            if (it != record.end() && detail::fragment_is_int(it->second)) {
+                it->second =
+                    detail::pandas_json_double(detail::fragment_to_double(it->second));
+            }
+        }
+    }
+}
+
 void write_jsonl(const DocumentBatch& batch, std::ostream& output,
                  const std::vector<std::string>& fields, bool force_ascii) {
     const std::unordered_set<std::string> columns(batch.columns.begin(), batch.columns.end());
@@ -642,6 +731,9 @@ void write_jsonl(const DocumentBatch& batch, std::ostream& output,
         }
         return;
     }
+    // Columns retyped to float64 render every number through pandas_json_double;
+    // nested numbers inside objects/arrays pass through unnormalized (documented).
+    const std::unordered_set<std::string> promoted = promoted_numeric_columns(batch);
     std::string line;
     for (const auto& record : batch.records) {
         line.clear();
@@ -657,6 +749,8 @@ void write_jsonl(const DocumentBatch& batch, std::ostream& output,
             const auto field = record.find(column);
             if (field == record.end()) {
                 line += "null";
+            } else if (promoted.count(column) && detail::fragment_is_number(field->second)) {
+                line += detail::pandas_json_double(detail::fragment_to_double(field->second));
             } else {
                 line += Parser(field->second, column, force_ascii).render_value();
             }

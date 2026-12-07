@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <stdexcept>
 
 #include "curator/python_semantics.h"
 #include "curator/stages/detail/fragments.h"
@@ -36,6 +37,20 @@ std::string fragment_or_null(const DocumentBatch::Record& record, const char* ke
     return it == record.end() ? "null" : it->second;
 }
 
+// pandas groupby treats numerically equal keys (5 and 5.0) as one group.
+std::string group_key(const std::string& fragment) {
+    if (detail::fragment_is_number(fragment)) {
+        double value = detail::fragment_to_double(fragment);
+        if (value == 0.0) {
+            value = 0.0;  // -0.0 == 0.0 for key equality
+        }
+        std::string token = "n#";
+        token.append(reinterpret_cast<const char*>(&value), sizeof value);
+        return token;
+    }
+    return fragment;
+}
+
 bool is_modality(const DocumentBatch::Record& record, const char* value) {
     const std::string modality = fragment_or_null(record, "modality");
     return detail::fragment_is_string(modality) && decode_json_string(modality) == value;
@@ -54,13 +69,17 @@ std::vector<bool> InterleavedImageToTextRatioFilterStage::content_keep_mask(
         return keep;
     }
     // groupby("sample_id") drops null keys; those rows stay True via fillna(True).
+    // The per-group group["modality"] access raises KeyError when the column is absent.
+    if (std::find(columns.begin(), columns.end(), "modality") == columns.end()) {
+        throw std::runtime_error("'modality'");
+    }
     std::map<std::string, std::vector<std::size_t>> groups;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const std::string sample_id = fragment_or_null(rows[i], "sample_id");
         if (detail::fragment_is_null(sample_id)) {
             continue;
         }
-        groups[sample_id].push_back(i);
+        groups[group_key(sample_id)].push_back(i);
     }
     for (const auto& group : groups) {
         long long image_count = 0;

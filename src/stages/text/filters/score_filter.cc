@@ -3,6 +3,7 @@
 
 #include "curator/stages/text/filters/score_filter.h"
 
+#include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/filters/doc_filter.h"
 #include "curator/stages/text/io/jsonl.h"
 
@@ -131,14 +132,9 @@ std::string Score::to_json() const {
     if (!std::isfinite(real_)) {
         return "null";
     }
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::setprecision(std::numeric_limits<double>::max_digits10) << real_;
-    auto value = out.str();
-    if (value.find_first_of(".eE") == std::string::npos) {
-        value += ".0";
-    }
-    return value;
+    // The score column is float64 upstream, so the fragment uses the pandas to_json
+    // double spelling (pandas_json_double).
+    return detail::pandas_json_double(real_);
 }
 
 ScoreFilter::ScoreFilter(Filter filter, const std::string& text_field)

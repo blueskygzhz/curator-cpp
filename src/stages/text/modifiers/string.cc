@@ -34,7 +34,11 @@ std::string from_code_points(const CodePoints& points, std::size_t begin, std::s
 }
 
 std::size_t find_sequence(const CodePoints& haystack, const CodePoints& needle, std::size_t from, bool reverse) {
-    if (needle.empty() || needle.size() > haystack.size()) {
+    // Python str.find("") returns `from` and str.rfind("") returns len(text).
+    if (needle.empty()) {
+        return reverse ? haystack.size() : from;
+    }
+    if (needle.size() > haystack.size()) {
         return std::string::npos;
     }
     if (!reverse) {

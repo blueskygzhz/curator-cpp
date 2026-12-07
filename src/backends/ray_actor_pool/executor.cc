@@ -2,6 +2,7 @@
 
 #include "curator/backends/ray_actor_pool/executor.h"
 
+#include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/io/jsonl.h"
 
 #include <algorithm>
@@ -39,7 +40,8 @@ std::string encode_json_object(const JsonMap& map) {
     return out;
 }
 
-// Python truthiness of a JSON scalar fragment (used for spec flags like is_raft_actor).
+// Python truthiness of a JSON scalar fragment (used for spec flags like is_raft_actor):
+// zero-valued numbers of any spelling (0, -0.0, 0e0) and empty containers are falsy.
 bool fragment_truthy(const std::string& fragment) {
     if (fragment == "null" || fragment == "false") {
         return false;
@@ -47,10 +49,16 @@ bool fragment_truthy(const std::string& fragment) {
     if (fragment == "true") {
         return true;
     }
-    if (fragment.size() >= 2 && fragment[0] == '"' && fragment[fragment.size() - 1] == '"') {
+    if (detail::fragment_is_string(fragment)) {
         return fragment.size() > 2;
     }
-    return fragment != "0" && fragment != "0.0";
+    if (fragment == "[]" || fragment == "{}") {
+        return false;
+    }
+    if (detail::fragment_is_number(fragment)) {
+        return detail::fragment_to_double(fragment) != 0.0;
+    }
+    return true;  // non-empty containers
 }
 
 }  // namespace

@@ -14,8 +14,9 @@ namespace curator {
 // not carry it. Documented deviations:
 //   - sort_values(segment_id) uses a stable sort; pandas defaults to quicksort, so ties on
 //     duplicate segment_ids within a document may order differently upstream.
-//   - groupby sorts document ids with homogeneous keys; mixed-type keys raise upstream and
-//     throw here.
+// groupby(document_id) mirrors pandas dropna=True (null ids dropped) and its mixed-key
+// ordering (numbers before strings, no error); a mixed single-column segment_id sort raises
+// the pandas "'<' not supported" TypeError like upstream.
 
 // modules/splitter.py DocumentSplitter: split text on the literal separator, one output row
 // per segment with a per-document segment id. Null or non-string text yields a single
@@ -29,9 +30,12 @@ struct DocumentSplitter {
 };
 
 // modules/joiner.py DocumentJoiner: inverse of DocumentSplitter. The no-max_length path
-// mirrors groupby(document_id).agg({text: separator.join of str(), others: first}); the
-// max_length path mirrors the upstream accumulator, including renumbering segment ids per
-// document. __post_init__ validation messages are preserved exactly.
+// mirrors groupby(document_id, as_index=False).agg({text: separator.join of str(),
+// others: "first"}); the max_length path mirrors the upstream accumulator, including
+// renumbering segment ids per document and committing non-string texts as their raw
+// values (concatenating them raises the Python TypeError). Missing columns raise the
+// pandas KeyError (message is str(KeyError), the field repr). __post_init__ validation
+// messages are preserved exactly.
 struct DocumentJoiner {
     std::string separator = "\n\n";
     std::string text_field = "text";

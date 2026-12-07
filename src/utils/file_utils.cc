@@ -162,9 +162,27 @@ long long parse_bytes_string_to_int(const std::string& raw) {
     const std::string prefix = size.substr(0, index);
     const std::string suffix = size.substr(index);
 
+    // Python float() accepts PEP 515 underscores between digits ("1_000"); strip the
+    // legal ones and let strtod reject anything that remains.
+    std::string numeric = prefix;
+    {
+        std::string stripped;
+        stripped.reserve(numeric.size());
+        for (std::size_t i = 0; i < numeric.size(); ++i) {
+            const char c = numeric[i];
+            if (c == '_' && i > 0 && i + 1 < numeric.size() &&
+                numeric[i - 1] >= '0' && numeric[i - 1] <= '9' && numeric[i + 1] >= '0' &&
+                numeric[i + 1] <= '9') {
+                continue;
+            }
+            stripped.push_back(c);
+        }
+        numeric = stripped;
+    }
+
     char* end = nullptr;
-    const double n = std::strtod(prefix.c_str(), &end);
-    if (end == nullptr || *end != '\0' || end == prefix.c_str()) {
+    const double n = std::strtod(numeric.c_str(), &end);
+    if (end == nullptr || *end != '\0' || end == numeric.c_str()) {
         throw std::invalid_argument("Could not interpret '" + prefix + "' as a number");
     }
     static const std::pair<const char*, long long> units[] = {

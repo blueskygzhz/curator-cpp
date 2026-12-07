@@ -30,11 +30,14 @@ std::vector<std::vector<std::string>> split_by_chunk_size(const std::vector<std:
 
 std::vector<std::vector<std::string>> split_into_n_chunks(const std::vector<std::string>& iterable,
                                                           std::size_t num_chunks) {
+    std::vector<std::vector<std::string>> chunks;
+    const std::size_t n = iterable.size();
+    if (n == 0) {
+        return chunks;  // upstream yields nothing for an empty iterable
+    }
     if (num_chunks == 0) {
         throw std::invalid_argument("integer division or modulo by zero");
     }
-    std::vector<std::vector<std::string>> chunks;
-    const std::size_t n = iterable.size();
     if (n <= num_chunks) {
         for (const std::string& value : iterable) {
             chunks.push_back({value});

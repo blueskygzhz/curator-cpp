@@ -22,6 +22,9 @@ DocumentBatch read_jsonl_files(const std::vector<std::string>& paths, const std:
 void write_jsonl(const DocumentBatch& batch, std::ostream& output);
 void write_jsonl(const DocumentBatch& batch, std::ostream& output,
                  const std::vector<std::string>& fields, bool force_ascii = false);
+// pandas DataFrame dtype inference over a decoded batch (see the .cc for the rules):
+// float64-promoted numeric columns rewrite int fragments to float spellings.
+void unify_batch_column_types(DocumentBatch& batch);
 DocumentBatch read_jsonl_allow_empty(std::istream& input);
 
 class JsonlReader {

@@ -84,8 +84,13 @@ std::vector<std::string> find_urls(const std::string& text) {
             }
             i += size;
         }
-        urls.push_back(text.substr(start, i - start));
-        search = i;
+        // The upstream pattern requires at least one token after the scheme.
+        if (i > start + (text.compare(start, 8, "https://") == 0 ? 8 : 7)) {
+            urls.push_back(text.substr(start, i - start));
+            search = i;
+        } else {
+            search = start + 1;
+        }
     }
     return urls;
 }
@@ -205,6 +210,9 @@ std::string lowercase_for_english_matching(const std::string& text) {
             result.push_back('k');
         } else if (code == 0x130) {
             result += "i\xcc\x87";
+        } else if (code == 0x17f) {
+            // U+017F LATIN SMALL LETTER LONG S folds to s in str.lower().
+            result.push_back('s');
         } else {
             result.append(text, start, i - start);
         }

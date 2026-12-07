@@ -19,10 +19,11 @@ namespace curator {
 // Operates on the port's JSONL DocumentBatch; `columns` supplies the upstream
 // batch column order. Empty vectors select the upstream constructor defaults.
 //
-// Documented deviations:
-//   - a sum column containing any null or non-integer yields the float sum rendered
-//     with Python float repr (pandas promotes to float64 when NaN is present);
-//   - "first" aggregation takes the first non-null value, matching pandas.
+// Column dtypes follow pandas to_pandas() semantics: typed on the whole batch before
+// any row filtering, so a null or float anywhere promotes the column to float64 (int
+// sums then render via repr, "5.0"). "sum" dispatches on the column dtype (int64
+// wrapping accumulation, float64, bool True-counts, object string concatenation or
+// Python-level numeric sum); "first" takes the first non-null value, matching pandas.
 
 struct ChunkMergeStage {
     std::string text_field = "cleaned_text";

@@ -2,6 +2,8 @@
 
 #include "curator/backends/xenna/executor.h"
 
+#include "curator/stages/detail/fragments.h"
+
 #include <cstdlib>
 #include <stdexcept>
 
@@ -60,7 +62,13 @@ XennaStageSizing validate_xenna_stage_sizing(const std::string& stage_name,
     bool has_legacy = false;
     double legacy = 0.0;
     const auto legacy_it = xenna_stage_spec.find("num_workers_per_node");
-    if (legacy_it != xenna_stage_spec.end()) {
+    if (legacy_it != xenna_stage_spec.end() && legacy_it->second != "null") {
+        // validate_num_workers_per_node rejects non-numbers with a TypeError message;
+        // null means the key is unset upstream.
+        if (!detail::fragment_is_number(legacy_it->second)) {
+            throw std::invalid_argument("num_workers_per_node for stage " + stage_name +
+                                        " must be a positive number.");
+        }
         legacy = validate_num_workers_per_node(true, fragment_to_double(legacy_it->second),
                                                stage_name);
         has_legacy = true;

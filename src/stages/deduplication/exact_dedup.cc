@@ -1,11 +1,13 @@
 #include "curator/stages/deduplication/exact_dedup.h"
 
 #include "detail/cudf_lowercase_data.h"
+#include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/io/jsonl.h"
 #include "detail/md5.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <locale>
 #include <sstream>
@@ -160,7 +162,9 @@ std::string normalize_hash_text(const std::string& text) {
     for (std::size_t i = 0; i < text.size();) {
         const auto start = i;
         const auto lead = static_cast<unsigned char>(text[i++]);
-        if (lead <= 0x20) {
+        // libcudf IS_SPACE: tab through carriage return and space only (the port
+        // previously folded every control character <= 0x20, a superset of cuDF).
+        if ((lead >= 0x09 && lead <= 0x0d) || lead == 0x20) {
             pending_space = !out.empty();
             continue;
         }
@@ -315,7 +319,18 @@ DocumentBatch remove_duplicate_ids(DocumentBatch batch, const DocumentBatch& rem
         auto& record = batch.records[i];
         const auto id = record.find(id_field);
         try {
-            if (id != record.end() && !is_null(id->second) && ids.count(integer_id(id->second))) {
+            if (id == record.end() || is_null(id->second)) {
+                // pandas isin keeps null and missing ids.
+            } else if (detail::fragment_is_number(id->second) && !detail::fragment_is_int(id->second)) {
+                // A pandas float64 id column (promoted by a null or float in the data)
+                // compares numerically in isin: integral floats match the int removal
+                // ids, non-integral floats never match and the row is kept.
+                const double value = std::strtod(id->second.c_str(), nullptr);
+                if (value >= -0x1p63 && value < 0x1p63 && std::floor(value) == value &&
+                    ids.count(static_cast<std::int64_t>(value))) {
+                    continue;
+                }
+            } else if (ids.count(integer_id(id->second))) {
                 continue;
             }
         } catch (const std::invalid_argument& error) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -85,16 +86,20 @@ bool fragment_less(const std::string& a, const std::string& b) {
         if (is_json_int(a) && is_json_int(b)) {
             return fragment_to_int(a) < fragment_to_int(b);
         }
-        const double da = fragment_to_double(a);
-        const double db = fragment_to_double(b);
-        if (da != db) {
-            return da < db;
-        }
-        return false;
+        // Mixed int/float compares exactly like CPython: widen through long double
+        // (lossless for int64) so 9007199254740993 and 9007199254740992.0 stay
+        // distinct even though both collapse to the same double.
+        const long double da =
+            is_json_int(a) ? static_cast<long double>(fragment_to_int(a))
+                           : static_cast<long double>(fragment_to_double(a));
+        const long double db =
+            is_json_int(b) ? static_cast<long double>(fragment_to_int(b))
+                           : static_cast<long double>(fragment_to_double(b));
+        return da < db;
     }
     if (a_num != b_num) {
-        // Mixed types raise when pandas sorts; grouping them deterministically keeps the
-        // port total. Documented deviation: parity rows use homogeneous key types.
+        // pandas groupby/sort order numbers before strings without raising; a lone
+        // sort_values on a mixed column raises instead (checked via fragment_sort_check).
         return a_num;
     }
     return decode_json_string(a) < decode_json_string(b);
@@ -166,29 +171,54 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
         }
         throw std::invalid_argument("length_field is specified but max_length is not");
     }
+    // pandas raises KeyError the first time a missing column is touched: sort_values
+    // (segment_id) before groupby (document_id) on the plain path, groupby first on
+    // the max_length path; text/length are touched per row afterwards. str(KeyError)
+    // is the repr of the field name. An empty batch returns before any column is
+    // touched (upstream `if df.empty: return batch`).
     if (batch.records.empty()) {
         return batch;
     }
+    const auto require_column = [&](const std::string& field) {
+        if (std::find(columns.begin(), columns.end(), field) == columns.end()) {
+            throw std::runtime_error("'" + field + "'");
+        }
+    };
+    if (has_max_length) {
+        require_column(document_id_field);
+        require_column(segment_id_field);
+        require_column(text_field);
+        require_column(length_field);
+    } else {
+        require_column(segment_id_field);
+        require_column(document_id_field);
+        require_column(text_field);
+    }
 
     // pandas groupby(document_id) uses dropna=True: rows with a missing/null document
-    // id never appear in the output. Mixed-type keys raise when pandas sorts them.
+    // id never appear in the output. Mixed-type keys do not raise in groupby (modern
+    // pandas orders numbers before strings); the sort below mirrors that.
     std::vector<IndexedRecord> order;
     order.reserve(batch.records.size());
-    {
-        std::vector<std::string> keys;
-        for (std::size_t i = 0; i < batch.records.size(); ++i) {
-            const auto it = batch.records[i].find(document_id_field);
-            if (it == batch.records[i].end() || it->second == "null") {
-                continue;
-            }
-            keys.push_back(it->second);
-            order.push_back({&batch.records[i], i});
+    for (std::size_t i = 0; i < batch.records.size(); ++i) {
+        const auto it = batch.records[i].find(document_id_field);
+        if (it == batch.records[i].end() || it->second == "null") {
+            continue;
         }
-        detail::fragment_sort_check(keys);
+        order.push_back({&batch.records[i], i});
     }
     if (order.empty()) {
         DocumentBatch out;
-        out.columns = columns;
+        if (has_max_length) {
+            out.columns = columns;
+        } else {
+            out.columns.push_back(document_id_field);
+            for (const auto& col : columns) {
+                if (col != document_id_field) {
+                    out.columns.push_back(col);
+                }
+            }
+        }
         const auto segment_col = std::find(out.columns.begin(), out.columns.end(), segment_id_field);
         if (drop_segment_id_field && segment_col != out.columns.end()) {
             out.columns.erase(segment_col);
@@ -259,10 +289,27 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
     });
 
     DocumentBatch out;
-    out.columns = columns;
-    const auto segment_col = std::find(out.columns.begin(), out.columns.end(), segment_id_field);
-    if (drop_segment_id_field && segment_col != out.columns.end()) {
-        out.columns.erase(segment_col);
+    const auto drop_segment_col = [&](std::vector<std::string>& cols) {
+        const auto segment_col = std::find(cols.begin(), cols.end(), segment_id_field);
+        if (drop_segment_id_field && segment_col != cols.end()) {
+            cols.erase(segment_col);
+        }
+    };
+    if (has_max_length) {
+        // The max_length path concats per-group DataFrames built from the original
+        // rows, so the original column order survives.
+        out.columns = columns;
+        drop_segment_col(out.columns);
+    } else {
+        // groupby(document_id, as_index=False).agg(...) puts the key column first,
+        // then the remaining columns in their original order.
+        out.columns.push_back(document_id_field);
+        for (const auto& col : columns) {
+            if (col != document_id_field) {
+                out.columns.push_back(col);
+            }
+        }
+        drop_segment_col(out.columns);
     }
 
     // The no-max_length path stringifies every text value (pandas .astype(str)); the
@@ -275,32 +322,45 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
     // pandas dtype inference for .astype(str): a text column whose non-null values
     // are all numeric is a numeric dtype, so nulls render "nan"; otherwise the
     // column is object dtype and nulls render "None" (bool/mixed columns with nulls
-    // stay object upstream).
-    const bool text_numeric = [&] {
+    // stay object upstream). A numeric column with any null or any float value is
+    // float64, so every value renders via float repr ("5" becomes "5.0").
+    bool text_numeric = false;
+    bool text_float = false;
+    {
         bool any_value = false;
         bool all_numeric = true;
+        bool any_null = false;
+        bool any_float = false;
         for (const auto& record : batch.records) {
             const auto it = record.find(text_field);
             if (it == record.end() || fragment_is_null(it->second)) {
+                any_null = true;
                 continue;
             }
             any_value = true;
             if (!is_json_number(it->second)) {
                 all_numeric = false;
+            } else if (!is_json_int(it->second)) {
+                any_float = true;
             }
         }
-        return any_value && all_numeric;
-    }();
+        text_numeric = any_value && all_numeric;
+        text_float = text_numeric && (any_null || any_float);
+    }
     const auto astype_str = [&](const std::string& fragment) {
         if (fragment_is_null(fragment)) {
             return text_numeric ? std::string("nan") : std::string("None");
+        }
+        if (text_float && is_json_number(fragment)) {
+            return py_float_repr(fragment_to_double(fragment));
         }
         return fragment_to_py_str(fragment);
     };
 
     if (!has_max_length) {
-        // Within each key-run of the (segment_id-sorted, key-sorted) order, join texts and
-        // keep the first occurrence of every other non-key column.
+        // Within each key-run of the (segment_id-sorted, key-sorted) order, join the
+        // texts; every other column (document_id included as the group key) uses the
+        // pandas "first" aggregation: the first non-null value, null when all are null.
         std::size_t run_begin = 0;
         while (run_begin < group_order.size()) {
             std::size_t run_end = run_begin + 1;
@@ -314,46 +374,75 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
                 ++run_end;
             }
             std::string joined;
-            DocumentBatch::Record first;
-            bool have_first = false;
             for (std::size_t i = run_begin; i < run_end; ++i) {
                 const DocumentBatch::Record& record = *order[group_order[i]].record;
-                if (!have_first) {
-                    first = record;
-                    have_first = true;
-                }
-                const std::string value = raw_text(record);
                 if (i != run_begin) {
                     joined += separator;
                 }
-                joined += astype_str(value);
+                joined += astype_str(raw_text(record));
             }
-            if (have_first) {
-                first[text_field] = encode_json_string(joined);
-                if (drop_segment_id_field) {
-                    first.erase(segment_id_field);
+            DocumentBatch::Record first;
+            for (const auto& col : columns) {
+                if (col == text_field) {
+                    continue;
                 }
-                out.records.push_back(std::move(first));
+                first[col] = "null";
+                for (std::size_t i = run_begin; i < run_end; ++i) {
+                    const DocumentBatch::Record& record = *order[group_order[i]].record;
+                    const auto it = record.find(col);
+                    const std::string value = it == record.end() ? "null" : it->second;
+                    if (!fragment_is_null(value)) {
+                        first[col] = value;
+                        break;
+                    }
+                }
             }
+            first[text_field] = encode_json_string(joined);
+            if (drop_segment_id_field) {
+                first.erase(segment_id_field);
+            }
+            out.records.push_back(std::move(first));
             run_begin = run_end;
         }
         return out;
     }
 
     // max_length path: the upstream accumulator over each document's sorted segments.
-    // Null text mirrors Python: a lone null segment commits as null; concatenating it
-    // raises "unsupported operand type(s) for +: 'NoneType' and 'str'".
-    const auto text_must_be_str = [&](const DocumentBatch::Record& record,
-                                      bool accumulator_side) -> std::string {
-        const std::string fragment = raw_text(record);
-        if (fragment == "null") {
-            throw std::invalid_argument(
-                std::string("unsupported operand type(s) for +: ") +
-                (accumulator_side ? "'NoneType' and 'str'" : "'str' and 'NoneType'"));
+    // A lone segment commits its raw text (null stays null, numbers stay numbers);
+    // concatenation evaluates `acc + separator` first and raises the Python TypeError
+    // for non-string operands. Lengths follow numpy semantics: int64 columns wrap on
+    // overflow, nulls are NaN (a NaN proposal never fits), bools add as 0/1.
+    const auto python_type_name = [](const std::string& fragment) -> std::string {
+        if (fragment_is_null(fragment)) {
+            return "NoneType";
         }
-        return decode_json_string(fragment);
+        if (fragment == "true" || fragment == "false") {
+            return "bool";
+        }
+        if (is_json_int(fragment)) {
+            return "int";
+        }
+        if (is_json_number(fragment)) {
+            return "float";
+        }
+        if (!fragment.empty() && fragment.front() == '[') {
+            return "list";
+        }
+        if (!fragment.empty() && fragment.front() == '{') {
+            return "dict";
+        }
+        return "str";
+    };
+    const auto concat_error = [&](const std::string& left, const std::string& right) {
+        throw std::invalid_argument("unsupported operand type(s) for +: '" +
+                                    python_type_name(left) + "' and '" +
+                                    python_type_name(right) + "'");
     };
     const std::size_t separator_len = code_points_of(separator).size();
+    const auto add_wrap = [](long long a, long long b) {
+        return static_cast<long long>(static_cast<unsigned long long>(a) +
+                                      static_cast<unsigned long long>(b));
+    };
     std::size_t run_begin = 0;
     while (run_begin < group_order.size()) {
         std::size_t run_end = run_begin + 1;
@@ -367,18 +456,28 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
             ++run_end;
         }
         bool accumulating = false;
-        bool acc_length_is_int = true;
-        bool acc_text_is_null = false;
-        double acc_length = 0.0;
-        std::string acc_text;
+        bool acc_len_int = true;   // all lengths so far are ints (exact int64 accumulation)
+        bool acc_len_nan = false;  // a null length entered the accumulator
+        long long acc_len_i = 0;
+        double acc_len_f = 0.0;
+        std::string acc_len_bool;      // raw bool fragment, committed as-is until arithmetic
+        std::string acc_text_fragment;  // raw fragment, committed as-is
+        std::string acc_text;           // decoded text, valid only when the fragment is a string
+        bool acc_text_is_string = false;
         DocumentBatch::Record acc_row;
         long long segment_counter = 0;
         const auto commit = [&]() {
             DocumentBatch::Record committed = acc_row;
-            committed[text_field] = acc_text_is_null ? "null" : encode_json_string(acc_text);
-            committed[length_field] = acc_length_is_int
-                                          ? std::to_string(static_cast<long long>(acc_length))
-                                          : py_float_repr(acc_length);
+            committed[text_field] = acc_text_fragment;
+            if (!acc_len_bool.empty()) {
+                committed[length_field] = acc_len_bool;  // numpy bool_ serializes as true/false
+            } else if (acc_len_nan) {
+                committed[length_field] = "null";  // NaN serializes as null
+            } else if (acc_len_int) {
+                committed[length_field] = std::to_string(acc_len_i);
+            } else {
+                committed[length_field] = py_float_repr(acc_len_f);
+            }
             committed[segment_id_field] = std::to_string(segment_counter);
             ++segment_counter;
             if (drop_segment_id_field) {
@@ -388,39 +487,94 @@ DocumentBatch DocumentJoiner::process(const DocumentBatch& batch,
         };
         for (std::size_t i = run_begin; i < run_end; ++i) {
             const DocumentBatch::Record& record = *order[group_order[i]].record;
+            const std::string fragment = raw_text(record);
             const auto len_it = record.find(length_field);
-            if (len_it == record.end() || !is_json_number(len_it->second)) {
-                throw std::invalid_argument("length column must contain numbers");
+            const std::string len_fragment =
+                len_it == record.end() ? std::string("null") : len_it->second;
+            bool row_len_int = false;
+            bool row_len_nan = false;
+            long long row_len_i = 0;
+            double row_len_f = 0.0;
+            if (len_it != record.end() && is_json_int(len_fragment)) {
+                row_len_int = true;
+                row_len_i = fragment_to_int(len_fragment);
+                row_len_f = static_cast<double>(row_len_i);
+            } else if (len_it != record.end() &&
+                       (len_fragment == "true" || len_fragment == "false")) {
+                row_len_int = true;
+                row_len_i = len_fragment == "true" ? 1 : 0;
+                row_len_f = static_cast<double>(row_len_i);
+            } else if (len_it != record.end() && is_json_number(len_fragment)) {
+                row_len_f = fragment_to_double(len_fragment);
+            } else if (len_it == record.end() || fragment_is_null(len_fragment)) {
+                row_len_nan = true;
+            } else {
+                // accumulator_length + row[length_field] raises before len(separator).
+                concat_error(acc_len_int && !acc_len_nan ? std::string("0") : std::string("0.0"),
+                             len_fragment);
             }
-            const bool len_is_int = is_json_int(len_it->second);
-            const double row_length = len_is_int ? static_cast<double>(fragment_to_int(len_it->second))
-                                                 : fragment_to_double(len_it->second);
             if (!accumulating) {
-                const std::string fragment = raw_text(record);
-                acc_text_is_null = fragment == "null";
-                acc_text = acc_text_is_null ? std::string() : decode_json_string(fragment);
-                acc_length = row_length;
-                acc_length_is_int = len_is_int;
+                acc_text_fragment = fragment;
+                acc_text_is_string = detail::fragment_is_string(fragment);
+                acc_text = acc_text_is_string ? decode_json_string(fragment) : std::string();
+                acc_len_int = row_len_int;
+                acc_len_nan = row_len_nan;
+                acc_len_i = row_len_i;
+                acc_len_f = row_len_f;
+                acc_len_bool = (len_it != record.end() &&
+                                (len_fragment == "true" || len_fragment == "false"))
+                                   ? len_fragment
+                                   : std::string();
                 acc_row = record;
                 accumulating = true;
                 continue;
             }
-            const double proposed = acc_length + row_length + static_cast<double>(separator_len);
-            if (proposed <= static_cast<double>(max_length)) {
-                if (acc_text_is_null) {
-                    throw std::invalid_argument(
-                        "unsupported operand type(s) for +: 'NoneType' and 'str'");
+            bool fits;
+            long long proposed_i = 0;
+            double proposed_f = 0.0;
+            if (acc_len_int && !acc_len_nan && row_len_int) {
+                proposed_i = add_wrap(add_wrap(acc_len_i, row_len_i),
+                                      static_cast<long long>(separator_len));
+                fits = proposed_i <= max_length;  // numpy int64 vs Python int: exact
+            } else {
+                const double acc_as_double =
+                    acc_len_nan ? std::numeric_limits<double>::quiet_NaN()
+                                : (acc_len_int ? static_cast<double>(acc_len_i) : acc_len_f);
+                proposed_f = acc_as_double + (row_len_nan ? std::numeric_limits<double>::quiet_NaN()
+                                                          : row_len_f) +
+                             static_cast<double>(separator_len);
+                fits = proposed_f <= static_cast<double>(max_length);  // NaN never fits
+            }
+            if (fits) {
+                if (!acc_text_is_string) {
+                    concat_error(acc_text_fragment, encode_json_string(separator));
                 }
-                acc_text += separator + text_must_be_str(record, false);
-                acc_length = proposed;
-                acc_length_is_int = acc_length_is_int && len_is_int;
+                if (!detail::fragment_is_string(fragment)) {
+                    concat_error(encode_json_string(separator), fragment);
+                }
+                acc_text += separator + decode_json_string(fragment);
+                acc_text_fragment = encode_json_string(acc_text);
+                acc_len_bool.clear();  // bool + anything is an int in numpy
+                if (acc_len_int && !acc_len_nan && row_len_int) {
+                    acc_len_i = proposed_i;
+                } else {
+                    acc_len_int = false;
+                    acc_len_f = proposed_f;
+                }
+                acc_len_nan = acc_len_nan || row_len_nan;
             } else {
                 commit();
-                const std::string fragment = raw_text(record);
-                acc_text_is_null = fragment == "null";
-                acc_text = acc_text_is_null ? std::string() : decode_json_string(fragment);
-                acc_length = row_length;
-                acc_length_is_int = len_is_int;
+                acc_text_fragment = fragment;
+                acc_text_is_string = detail::fragment_is_string(fragment);
+                acc_text = acc_text_is_string ? decode_json_string(fragment) : std::string();
+                acc_len_int = row_len_int;
+                acc_len_nan = row_len_nan;
+                acc_len_i = row_len_i;
+                acc_len_f = row_len_f;
+                acc_len_bool = (len_it != record.end() &&
+                                (len_fragment == "true" || len_fragment == "false"))
+                                   ? len_fragment
+                                   : std::string();
                 acc_row = record;
             }
         }
