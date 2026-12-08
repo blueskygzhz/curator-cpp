@@ -123,3 +123,9 @@ set_target_properties(curator-ray-api-retry-test PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     BUILD_WITH_INSTALL_RPATH ON
     INSTALL_RPATH "$ORIGIN")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(CTest)
+endif()
+if(BUILD_TESTING)
+    add_test(NAME curator.ray_api_stage_actor_retry COMMAND curator-ray-api-retry-test)
+endif()
