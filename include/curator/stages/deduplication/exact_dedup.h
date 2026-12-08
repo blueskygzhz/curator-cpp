@@ -20,6 +20,13 @@ struct ExactDedupResult {
 ExactDedupResult exact_duplicate_ids_auto(DocumentBatch batch, const std::vector<std::string>& paths,
                                           const std::string& text_field = "text", bool normalize_text = false);
 
+// Whole-input exact deduplication over one ordered input (the ExactDuplicates barrier). Assigns
+// row-order IDs, keeps the first record per text digest, and returns the surviving records in input
+// order with no internal ID column. Same rules as exact_duplicate_ids + remove_duplicate_ids, which
+// is how the CLI's exact-dedup / remove-duplicates pair treats one file group.
+DocumentBatch exact_dedup_whole_input(DocumentBatch batch, const std::string& text_field = "text",
+                                      bool normalize_text = false);
+
 DocumentBatch assign_dedup_ids(DocumentBatch batch, const std::vector<std::string>& paths,
                                const std::string& registry_json);
 DocumentBatch remove_duplicate_ids(DocumentBatch batch, const DocumentBatch& removal_ids,

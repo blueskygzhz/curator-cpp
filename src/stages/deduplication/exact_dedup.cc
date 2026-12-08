@@ -293,6 +293,21 @@ DocumentBatch assign_dedup_ids(DocumentBatch batch, const std::vector<std::strin
     return batch;
 }
 
+DocumentBatch exact_dedup_whole_input(DocumentBatch batch, const std::string& text_field, bool normalize_text) {
+    if (text_field == auto_id_field) {
+        throw std::invalid_argument("text field conflicts with the automatic ID field");
+    }
+    if (has_column(batch, auto_id_field)) {
+        throw std::invalid_argument("input already has the internal dedup ID column");
+    }
+    if (batch.records.size() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        throw std::overflow_error("too many records for automatic IDs");
+    }
+    append_ids(batch, 0);
+    const DocumentBatch removals = exact_duplicate_ids(batch, auto_id_field, text_field, normalize_text);
+    return remove_duplicate_ids(std::move(batch), removals, auto_id_field, auto_id_field, true);
+}
+
 DocumentBatch remove_duplicate_ids(DocumentBatch batch, const DocumentBatch& removal_ids,
                                    const std::string& id_field, const std::string& duplicate_id_field,
                                    bool drop_id_field) {

@@ -257,8 +257,8 @@ DocumentBatch TextLengthFilterStage::process_data(DocumentBatch batch) {
 ExactDedupStage::ExactDedupStage(const std::string& config_json)
     : ProcessingStage("ExactDuplicates") {
     const stage_detail::StageConfig config("ExactDuplicates", config_json);
-    config.reject_unknown({"text_field", "batch_size", "name", "cpus", "gpus", "gpu_memory_gb",
-                           "num_workers", "num_workers_per_node", "runtime_env"});
+    config.reject_unknown({"text_field", "normalize_text", "batch_size", "name", "cpus", "gpus",
+                           "gpu_memory_gb", "num_workers", "num_workers_per_node", "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
@@ -269,6 +269,7 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
         throw std::invalid_argument("batch_size must be positive");
     }
     text_field_ = config.text("text_field").empty() ? "text" : config.text("text_field");
+    normalize_text_ = config.boolean("normalize_text", false);
     has_num_workers_ = config.has("num_workers");
     num_workers_ = config.integer("num_workers", 0);
     has_num_workers_per_node_ = config.has("num_workers_per_node");
@@ -276,18 +277,13 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
 }
 
 DocumentBatch ExactDedupStage::process_data(DocumentBatch batch) {
-    std::size_t kept = 0;
-    for (std::size_t row = 0; row < batch.records.size(); ++row) {
-        if (!seen_.insert(text_value(batch.records[row], text_field_)).second) {
-            continue;
-        }
-        if (row != kept) {
-            batch.records[kept] = std::move(batch.records[row]);
-        }
-        ++kept;
-    }
-    batch.records.resize(kept);
-    return batch;
+    // Refuse rather than keep per-worker state: a per-batch seen-set only removes duplicates within
+    // one actor, which is not the whole-input result. The Ray executor runs this stage through
+    // exact_dedup_whole_input on the driver instead.
+    (void)batch;
+    throw std::logic_error(
+        "ExactDuplicates is a whole-input barrier and cannot run per batch; "
+        "run it through the executor (exact_dedup_whole_input)");
 }
 
 }  // namespace curator

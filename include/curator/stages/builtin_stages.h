@@ -87,9 +87,10 @@ private:
     double num_workers_per_node_ = 0.0;
 };
 
-// Exact-text deduplication within the batches this instance sees. Config:
-// {"text_field": "text", "batch_size": N?}. Stateful per worker, like upstream's
-// ExactDuplicates in a single-worker stage: the first occurrence of a text wins.
+// Exact-text deduplication over one whole input. Config: {"text_field": "text",
+// "normalize_text": false, "batch_size": N?}. Deduplication needs every record at once, so this
+// stage is a driver-side barrier: the Ray executor runs it through exact_dedup_whole_input and never
+// hands it to a worker. process_data() therefore refuses per-batch execution.
 class ExactDedupStage : public ProcessingStage {
 public:
     explicit ExactDedupStage(const std::string& config_json);
@@ -102,13 +103,15 @@ public:
     long long num_workers() const override { return num_workers_; }
     bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
     double num_workers_per_node() const override { return num_workers_per_node_; }
+    const std::string& text_field() const { return text_field_; }
+    bool normalize_text() const { return normalize_text_; }
     DocumentBatch process_data(DocumentBatch batch) override;
 
 private:
     std::string text_field_;
+    bool normalize_text_ = false;
     std::string runtime_env_;
     long long batch_size_ = 1;
-    std::unordered_set<std::string> seen_;
     bool has_num_workers_ = false;
     long long num_workers_ = 0;
     bool has_num_workers_per_node_ = false;

@@ -5,6 +5,7 @@
 #include "curator/backends/pipeline_spec.h"
 #include "curator/backends/utils.h"
 #include "curator/stages/builtin_stages.h"
+#include "curator/stages/deduplication/exact_dedup.h"
 #include "curator/stages/registry.h"
 #include "curator/stages/text/filters/factory.h"
 #include "curator/stages/text/filters/score_filter.h"
@@ -30,6 +31,15 @@ bool throws_invalid_argument(const std::function<void()>& body) {
     try {
         body();
     } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+bool throws_logic_error(const std::function<void()>& body) {
+    try {
+        body();
+    } catch (const std::logic_error&) {
         return true;
     }
     return false;
@@ -202,14 +212,35 @@ void check_text_length_filter() {
 void check_exact_dedup() {
     std::shared_ptr<curator::ProcessingStage> stage = curator::build_stage("ExactDuplicates", "{}");
     check(stage->has_batch_size() && stage->batch_size() == 1, "default batch_size is 1");
-    const curator::DocumentBatch first = stage->process_data(parse(
-        "{\"text\":\"a\",\"id\":1}\n{\"text\":\"a\",\"id\":2}\n{\"text\":\"b\",\"id\":3}\n"));
-    check(serialise(first) == "{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n",
-          "duplicates within a batch are dropped, first wins");
-    const curator::DocumentBatch second =
-        stage->process_data(parse("{\"text\":\"a\",\"id\":4}\n{\"text\":\"c\",\"id\":5}\n"));
-    check(serialise(second) == "{\"text\":\"c\",\"id\":5}\n",
-          "stage state persists across batches, like a single-worker stage");
+    check(throws_logic_error([&] { stage->process_data(parse("{\"text\":\"a\",\"id\":1}\n")); }),
+          "ExactDuplicates must refuse per-batch execution (it is a whole-input barrier)");
+
+    // Whole-input semantics: a duplicate in a later batch is removed too, first occurrence wins,
+    // and the internal ID column does not leak into the output.
+    const curator::DocumentBatch whole = curator::exact_dedup_whole_input(
+        parse("{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n{\"text\":\"a\",\"id\":2}\n"
+              "{\"text\":\"c\",\"id\":5}\n"));
+    check(serialise(whole) == "{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n{\"text\":\"c\",\"id\":5}\n",
+          "whole-input dedup keeps the first occurrence in input order");
+    check(whole.columns == std::vector<std::string>({"text", "id"}),
+          "the internal dedup ID column must be dropped from the columns");
+
+    // normalize_text is the CLI's --normalize-text: case and whitespace runs fold together.
+    const std::string folded =
+        "{\"text\":\"Hello World\",\"id\":1}\n{\"text\":\"hello   world \",\"id\":2}\n{\"text\":\"other\",\"id\":3}\n";
+    check(serialise(curator::exact_dedup_whole_input(parse(folded), "text", true)) ==
+              "{\"text\":\"Hello World\",\"id\":1}\n{\"text\":\"other\",\"id\":3}\n",
+          "normalize_text must treat case and whitespace variants as duplicates");
+    check(serialise(curator::exact_dedup_whole_input(parse(folded), "text", false)) ==
+              serialise(parse(folded)),
+          "without normalize_text the variants are distinct");
+
+    std::shared_ptr<curator::ProcessingStage> normalized =
+        curator::build_stage("ExactDuplicates", "{\"normalize_text\": true}");
+    const auto typed = std::dynamic_pointer_cast<curator::ExactDedupStage>(normalized);
+    check(typed && typed->normalize_text(), "normalize_text must round-trip through the stage config");
+    check(throws_invalid_argument([] { curator::build_stage("ExactDuplicates", "{\"bogus\": 1}"); }),
+          "unknown ExactDuplicates config keys must be rejected");
 }
 
 void check_stage_runtime_env() {

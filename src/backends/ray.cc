@@ -8,7 +8,11 @@
 #include "curator/backends/ray.h"
 
 #include "curator/backends/utils.h"
+#include "curator/stages/builtin_stages.h"
+#include "curator/stages/deduplication/exact_dedup.h"
 #include "curator/stages/detail/fragments.h"
+#include "curator/stages/registry.h"
+#include "curator/stages/text/io/jsonl.h"
 
 #include <ray/api.h>
 
@@ -406,6 +410,43 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     return outputs;
 }
 
+// ExactDuplicates is a whole-input barrier (ExactDedupStage): deduplication needs every record of the
+// stage input at once, so the driver merges the batches in input order, removes duplicates across
+// all of them (exact_dedup_whole_input, the CLI's exact-dedup + remove-duplicates rules), and emits
+// one batch. No actor pool is started for this stage, so its num_workers/batch_size do not apply.
+std::vector<std::string> run_exact_dedup_barrier(const StagePlan& plan,
+                                                 const std::vector<std::string>& batches,
+                                                 StageRunStats* stats) {
+    stats->name = plan.name;
+    stats->batches_in = static_cast<long long>(batches.size());
+    DocumentBatch merged;
+    for (const auto& batch : batches) {
+        stats->records_in += count_jsonl_records(batch);
+        std::istringstream input(batch);
+        DocumentBatch parsed = read_jsonl(input);
+        for (auto& record : parsed.records) {
+            merged.records.push_back(std::move(record));
+        }
+        for (const auto& column : parsed.columns) {
+            if (std::find(merged.columns.begin(), merged.columns.end(), column) == merged.columns.end()) {
+                merged.columns.push_back(column);
+            }
+        }
+    }
+    const std::shared_ptr<ProcessingStage> stage = build_stage(plan.class_name, plan.config_json);
+    const auto dedup = std::dynamic_pointer_cast<ExactDedupStage>(stage);
+    if (!dedup) {
+        throw std::logic_error(plan.name + ": ExactDuplicates barrier got a different stage class");
+    }
+    const DocumentBatch deduplicated =
+        exact_dedup_whole_input(std::move(merged), dedup->text_field(), dedup->normalize_text());
+    std::ostringstream text;
+    write_jsonl(deduplicated, text);
+    stats->batches_out = 1;
+    stats->records_out = count_jsonl_records(text.str());
+    return {text.str()};
+}
+
 std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>& plans,
                                                    const std::vector<std::string>& batches,
                                                    std::vector<StageRunStats>* stats) {
@@ -428,7 +469,11 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     std::vector<std::string> current = batches;
     for (std::size_t index = 0; index < plans.size(); ++index) {
         collected.push_back(StageRunStats());
-        current = run_stage(plans[index], current, &collected.back());
+        if (plans[index].class_name == "ExactDuplicates") {
+            current = run_exact_dedup_barrier(plans[index], current, &collected.back());
+        } else {
+            current = run_stage(plans[index], current, &collected.back());
+        }
         if (options_.verbose) {
             const StageRunStats& done = collected.back();
             std::cerr << "curator-ray-api: stage " << index << " " << done.name << " ("
