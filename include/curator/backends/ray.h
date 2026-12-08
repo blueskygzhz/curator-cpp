@@ -38,13 +38,8 @@ struct RayExecutorOptions {
     bool verbose = false;
 };
 
-// File-partitioning strategies (upstream FilePartitioningStage semantics).
-std::vector<std::vector<std::string>> partition_files_by_count(
-    const std::vector<std::string>& files, std::size_t count);
-// blocksize accepts suffixes b/kb/mb/gb/kib/mib/gib (upstream blocksize parsing).
-std::vector<std::vector<std::string>> partition_files_by_size(std::vector<std::string> files,
-                                                              long long blocksize);
-long long parse_blocksize(const std::string& text);
+// File-partitioning strategies live in backends/partition.h (Ray-free, C++11);
+// ray.cc uses them to build the per-task inputs.
 
 class RayExecutor {
 public:

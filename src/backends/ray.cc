@@ -17,9 +17,6 @@
 
 #include "../ray_api/ray_task.h"  // ProcessPartition: shared driver/worker declaration
 
-#include <sys/stat.h>
-
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -79,67 +76,6 @@ std::vector<std::pair<std::string, std::string>> merge_task_env(
 }
 
 }  // namespace
-
-std::vector<std::vector<std::string>> partition_files_by_count(
-    const std::vector<std::string>& files, std::size_t count) {
-    std::vector<std::vector<std::string>> partitions;
-    for (std::size_t i = 0; i < files.size(); i += count) {
-        partitions.push_back(std::vector<std::string>(
-            files.begin() + static_cast<std::ptrdiff_t>(i),
-            files.begin() +
-                static_cast<std::ptrdiff_t>(std::min(i + count, files.size()))));
-    }
-    return partitions;
-}
-
-std::vector<std::vector<std::string>> partition_files_by_size(std::vector<std::string> files,
-                                                              long long blocksize) {
-    std::sort(files.begin(), files.end(), [](const std::string& a, const std::string& b) {
-        struct stat sa, sb;
-        const long long size_a = stat(a.c_str(), &sa) == 0 ? sa.st_size : 0;
-        const long long size_b = stat(b.c_str(), &sb) == 0 ? sb.st_size : 0;
-        return size_a < size_b;
-    });
-    std::vector<std::vector<std::string>> partitions;
-    std::vector<std::string> current;
-    long long current_size = 0;
-    for (const auto& path : files) {
-        struct stat info;
-        const long long size = stat(path.c_str(), &info) == 0 ? info.st_size : 0;
-        if (!current.empty() && current_size + size > blocksize) {
-            partitions.push_back(current);
-            current.clear();
-            current_size = 0;
-        }
-        current.push_back(path);
-        current_size += size;
-    }
-    if (!current.empty()) {
-        partitions.push_back(current);
-    }
-    return partitions;
-}
-
-long long parse_blocksize(const std::string& text) {
-    static const struct {
-        const char* suffix;
-        long long factor;
-    } kSuffixes[] = {{"gib", 1LL << 30}, {"mib", 1LL << 20}, {"kib", 1LL << 10},
-                     {"gb", 1000000000LL}, {"mb", 1000000LL}, {"kb", 1000LL},
-                     {"b", 1}};
-    std::string lower = text;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    for (const auto& entry : kSuffixes) {
-        const std::string suffix = entry.suffix;
-        if (lower.size() > suffix.size() &&
-            lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            return static_cast<long long>(
-                       std::atof(lower.substr(0, lower.size() - suffix.size()).c_str())) *
-                   entry.factor;
-        }
-    }
-    return std::atoll(lower.c_str());
-}
 
 RayExecutor::RayExecutor(const RayExecutorOptions& options)
     : options_(options), initialized_(false) {

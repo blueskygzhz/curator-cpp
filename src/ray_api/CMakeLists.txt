@@ -56,7 +56,9 @@ else()
             "${CURATOR_ROOT}/src/python_semantics.cc")
         target_include_directories(${target} PRIVATE "${CURATOR_ROOT}/include")
     endforeach()
-    target_sources(curator-ray-api PRIVATE "${CURATOR_ROOT}/src/backends/ray.cc")
+    target_sources(curator-ray-api PRIVATE
+        "${CURATOR_ROOT}/src/backends/partition.cc"
+        "${CURATOR_ROOT}/src/backends/ray.cc")
 endif()
 
 foreach(target curator-ray-worker curator-ray-api)

@@ -23,6 +23,7 @@
 // --ray-address) works end to end. The code below is complete against the
 // public C++ API.
 
+#include "curator/backends/partition.h"
 #include "curator/backends/ray.h"
 
 #include <dirent.h>

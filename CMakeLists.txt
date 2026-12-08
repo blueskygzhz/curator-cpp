@@ -10,6 +10,7 @@ add_library(curator STATIC
     src/backends/base.cc
     src/backends/internal/raft/ray_comms.cc
     src/backends/local.cc
+    src/backends/partition.cc
     src/backends/ray_actor_pool/executor.cc
     src/backends/ray_actor_pool/utils.cc
     src/backends/ray_data/diagnostics.cc
@@ -115,6 +116,9 @@ if(BUILD_TESTING)
     target_link_libraries(curator-score-filter-tests PRIVATE curator::curator)
     target_include_directories(curator-score-filter-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME curator.score_filter COMMAND curator-score-filter-tests)
+    add_executable(curator-partition-tests tests/partition_test.cc)
+    target_link_libraries(curator-partition-tests PRIVATE curator::curator)
+    add_test(NAME curator.partition COMMAND curator-partition-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
