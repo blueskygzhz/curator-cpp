@@ -88,6 +88,35 @@ job 结果一致。
 
 已验证（本地 head，20 文件 3000 行，files_per_partition=3 对照上游 ray_data
 executor）：local 与 upload 两种模式输出逐字节多重集一致。
+
+### Task 级直连：curator-ray-api（Ray C++ API）
+
+`src/ray_api/` 提供基于 Ray C++ API（libray_api）的 task 级驱动：driver 按分区
+`ray::Task(ProcessPartition)` 提交，每个 Ray worker 加载 `libcurator-ray-worker.so`
+（经 `code_search_path`），task 内 fork/exec curator-cpp 跑一个分区（一分区一批次，
+与 FilePartitioningStage 语义一致）。
+
+```sh
+cmake -S src/ray_api -B build-rayapi -DCMAKE_CXX_COMPILER=g++-12 \
+    && cmake --build build-rayapi
+ray start --head --port 6379
+RAY_ADDRESS=auto ./build-rayapi/curator-ray-api \
+    --input-dir /data/in --output-dir /data/out \
+    --files-per-partition 8 --curator-cpp ./build/curator-cpp \
+    -- score-filter --filter word-count --min 5 --max 200 --score-field wc
+```
+
+两点必须知道：
+
+1. **libray_api 头文件写死 C++17**（`std::string_view`），C++11/C++14 均无法编译；
+   故仅这两个 target 用 C++17（独立子项目或主编译器 ≥ gcc 7 时自动纳入主构建），
+   库本体保持 C++11。
+2. **pip 版 libray_api（ray 2.60）运行时损坏**：`ray::Init` 内
+   `ConfigInternal::Init` 必然 SIGSEGV（local mode 为 `std::length_error`），
+   与各标准/调用方式无关（gdb 栈确认崩在预编译 .so 内）。代码已按公开 API 完整
+   实现并验证到 Init 之前（编译、链接、函数注册、分区全部就绪），待 Ray 修复该
+   组件或换用可用版本后即能跑通，无需改代码。生产环境在此之前请使用
+   `curator-ray`（REST Job API，上一节）。
 ```
 
 ## 功能覆盖

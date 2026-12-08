@@ -76,6 +76,28 @@ target_link_libraries(curator-cpp PRIVATE curator::curator)
 add_executable(curator-ray src/ray_job.cc)
 set_target_properties(curator-ray PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)
 
+# Task-level driver on the Ray C++ API (libray_api), in src/ray_api. The prebuilt
+# libray_api headers require C++17 (std::string_view), so these targets need a
+# C++17-capable compiler while the library stays C++11; they are included in the
+# main build only when the active compiler supports it. Otherwise build them
+# standalone:
+#   cmake -S src/ray_api -B build-rayapi -DCMAKE_CXX_COMPILER=g++-12 && cmake --build build-rayapi
+option(CURATOR_WITH_RAY_API "Build the libray_api-based curator-ray-api driver" ON)
+if(CURATOR_WITH_RAY_API)
+    execute_process(COMMAND python3 -c "import ray, os; print(os.path.join(os.path.dirname(ray.__file__), 'cpp'))"
+                    OUTPUT_VARIABLE RAY_CPP_HOME OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 7 AND
+       EXISTS "${RAY_CPP_HOME}/include/ray/api.h" AND EXISTS "${RAY_CPP_HOME}/lib/libray_api.so")
+        add_subdirectory(src/ray_api)
+    else()
+        message(WARNING "curator-ray-api not added to this build: requires a C++17 compiler "
+                        "(current ${CMAKE_CXX_COMPILER_VERSION}) and the ray-cpp package; "
+                        "build it standalone: cmake -S src/ray_api -B build-rayapi "
+                        "-DCMAKE_CXX_COMPILER=g++-12 && cmake --build build-rayapi")
+    endif()
+endif()
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
 endif()
