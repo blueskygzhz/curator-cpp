@@ -1,5 +1,6 @@
 #include "curator/stages/deduplication/exact_dedup.h"
 #include "curator/backends/local.h"
+#include "curator/backends/utils.h"
 #include "curator/stages/text/filters/score_filter.h"
 #include "curator/stages/text/filters/heuristic.h"
 #include "curator/stages/text/filters/code.h"
@@ -51,6 +52,7 @@ void usage(std::ostream& out) {
         << "                         --include-left | --exclude-left, --include-right | --exclude-right,\n"
         << "                         --strip | --no-strip)\n"
         << "       curator-cpp normalize-newlines [--text-field NAME] [--input PATH]...\n"
+        << "       curator-cpp backends [--merge BASE.json] [--override OVERRIDE.json]\n"
         << "       curator-cpp exact-dedup (--id-field NAME | --id-registry PATH)\n"
         << "       [--normalize-text] [--text-field NAME] [--input PATH]...\n"
         << "       curator-cpp remove-duplicates --ids-to-remove PATH [--id-field NAME]\n"
@@ -844,6 +846,85 @@ int modify_main(int argc, char** argv) {
 
 }  // namespace
 
+// backends/utils.py pure-logic entry point: deep-merge two executor configs
+// (backends/utils.py merge_executor_configs) and report the env_vars override
+// warning (warn_on_env_var_override) on stderr. The merged config JSON is
+// written to stdout; both flags are optional (missing = upstream None).
+int backends_main(int argc, char** argv) {
+    std::string base_path, override_path;
+    try {
+        for (int i = 2; i < argc; ++i) {
+            const std::string option = argv[i];
+            if (option == "--help") {
+                usage(std::cout);
+                return 0;
+            }
+            if (option != "--merge" && option != "--override") {
+                throw std::invalid_argument("unknown option: " + option);
+            }
+            if (++i == argc || argv[i][0] == '\0') {
+                throw std::invalid_argument("missing value for " + option);
+            }
+            if (option == "--merge") {
+                base_path = argv[i];
+            } else {
+                override_path = argv[i];
+            }
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "curator-cpp: " << error.what() << '\n';
+        return 2;
+    }
+
+    try {
+        const auto read_config = [](const std::string& path) {
+            std::ifstream in(path.c_str());
+            if (!in) {
+                throw std::invalid_argument("cannot read config file: " + path);
+            }
+            std::ostringstream buffer;
+            buffer << in.rdbuf();
+            return buffer.str();
+        };
+        curator::JsonMap base, override_config;
+        const curator::JsonMap* base_ptr = nullptr;
+        const curator::JsonMap* override_ptr = nullptr;
+        if (!base_path.empty()) {
+            base = curator::decode_json_object(read_config(base_path));
+            base_ptr = &base;
+        }
+        if (!override_path.empty()) {
+            override_config = curator::decode_json_object(read_config(override_path));
+            override_ptr = &override_config;
+        }
+        const curator::JsonMap merged = curator::merge_executor_configs(base_ptr, override_ptr);
+
+        std::string warning;
+        curator::warn_on_env_var_override(base_ptr, &merged, &warning);
+        if (!warning.empty()) {
+            std::cerr << warning << '\n';
+        }
+
+        std::string out = "{";
+        bool first = true;
+        for (const auto& entry : merged) {
+            if (!first) {
+                out += ",";
+            }
+            first = false;
+            out += curator::encode_json_string(entry.first);
+            out += ":";
+            out += entry.second;
+        }
+        out += "}";
+        std::cout << out << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << "curator-cpp: " << error.what() << '\n';
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
@@ -861,6 +942,9 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "normalize-newlines") {
         return normalize_newlines_main(argc, argv);
+    }
+    if (argc > 1 && std::string(argv[1]) == "backends") {
+        return backends_main(argc, argv);
     }
     std::string text_field = "text";
     std::size_t minimum = 0;

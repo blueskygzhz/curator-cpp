@@ -74,6 +74,7 @@ target_link_libraries(curator-cpp PRIVATE curator::curator)
 # C++ entry point that submits pipelines to a Ray cluster via the dashboard Job
 # Submission HTTP API (POSIX sockets only, no external dependencies).
 add_executable(curator-ray src/ray_job.cc)
+target_link_libraries(curator-ray PRIVATE curator::curator)
 set_target_properties(curator-ray PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)
 
 # Task-level driver on the Ray C++ API (libray_api), in src/ray_api. The prebuilt

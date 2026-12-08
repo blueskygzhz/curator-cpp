@@ -25,6 +25,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "curator/backends/utils.h"
+#include "curator/stages/detail/fragments.h"
+#include "curator/stages/text/io/jsonl.h"
+
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -389,7 +393,6 @@ int run(int argc, char** argv) {
     }
 
     try {
-        std::vector<std::string> config_args;
         if (packaged) {
             if (!copy_file(cpp_path, staging + "/curator-cpp")) {
                 throw std::runtime_error("cannot copy " + cpp_path + " into staging dir");
@@ -400,27 +403,72 @@ int run(int argc, char** argv) {
             if (std::system(copy_cmd.c_str()) != 0) {
                 throw std::runtime_error("cannot copy curator_ray package from " + pkg_dir);
             }
-            auto stage_config = [&](const std::string& path, const char* name) {
-                if (!copy_file(path, staging + "/" + name)) {
-                    throw std::runtime_error("cannot read " + path);
+        }
+
+        // Executor configs are processed here, in C++, against the ported
+        // backends/utils.py logic (the authority; the Python scheduler only keeps
+        // its own mirror for standalone use): deep-merge, env override warning,
+        // num_workers_per_node validation, then env_vars flow into the job's
+        // runtime_env so every task inherits them.
+        std::vector<std::pair<std::string, std::string>> job_env;
+        {
+            const auto read_config = [](const std::string& path) {
+                std::ifstream in(path.c_str());
+                if (!in) {
+                    throw std::runtime_error("cannot read config file: " + path);
                 }
-                config_args.emplace_back(std::string("--") + name);
-                config_args.push_back("./" + std::string(name));
+                std::ostringstream buffer;
+                buffer << in.rdbuf();
+                return buffer.str();
             };
-            if (!executor_config.empty()) {
-                stage_config(executor_config, "executor-config.json");
-            }
+            curator::JsonMap base_config, override_config;
+            const curator::JsonMap* base_ptr = nullptr;
+            const curator::JsonMap* override_ptr = nullptr;
             if (!existing_config.empty()) {
-                stage_config(existing_config, "existing-executor-config.json");
+                base_config = curator::decode_json_object(read_config(existing_config));
+                base_ptr = &base_config;
             }
-        } else {
             if (!executor_config.empty()) {
-                config_args.emplace_back("--executor-config");
-                config_args.push_back(executor_config);
+                override_config = curator::decode_json_object(read_config(executor_config));
+                override_ptr = &override_config;
             }
-            if (!existing_config.empty()) {
-                config_args.emplace_back("--existing-executor-config");
-                config_args.push_back(existing_config);
+            const curator::JsonMap merged =
+                curator::merge_executor_configs(base_ptr, override_ptr);
+
+            std::string warning;
+            curator::warn_on_env_var_override(base_ptr, &merged, &warning);
+            if (!warning.empty()) {
+                std::cerr << warning << '\n';
+            }
+
+            const auto nwpn = merged.find("num_workers_per_node");
+            if (nwpn != merged.end() && nwpn->second != "null") {
+                if (!curator::detail::fragment_is_number(nwpn->second)) {
+                    throw std::runtime_error(
+                        "num_workers_per_node for stage curator-ray must be a positive number.");
+                }
+                const double value =
+                    curator::validate_num_workers_per_node(true, curator::detail::fragment_to_double(nwpn->second),
+                                                           "curator-ray");
+                std::cerr << "curator-ray: num_workers_per_node=" << value << '\n';
+            }
+
+            const auto env_it = merged.find("runtime_env");
+            if (env_it != merged.end() && curator::detail::fragment_is_object(env_it->second)) {
+                const curator::JsonMap runtime_env = curator::decode_json_object(env_it->second);
+                const auto vars_it = runtime_env.find("env_vars");
+                if (vars_it != runtime_env.end() &&
+                    curator::detail::fragment_is_object(vars_it->second)) {
+                    for (const auto& var : curator::decode_json_object(vars_it->second)) {
+                        job_env.emplace_back(var.first, curator::decode_json_string(var.second));
+                    }
+                }
+            }
+        }
+        if (!env_vars.empty()) {
+            // --env-vars JSON object, merged last (wins over config env_vars).
+            for (const auto& var : curator::decode_json_object(env_vars)) {
+                job_env.emplace_back(var.first, curator::decode_json_string(var.second));
             }
         }
 
@@ -467,12 +515,6 @@ int run(int argc, char** argv) {
         if (!blocksize.empty()) {
             entrypoint << "--blocksize " << shell_quote(blocksize) << " ";
         }
-        for (const auto& config_arg : config_args) {
-            entrypoint << shell_quote(config_arg) << " ";
-        }
-        if (!env_vars.empty()) {
-            entrypoint << "--env-vars " << shell_quote(env_vars) << " ";
-        }
         if (verbose) {
             entrypoint << "--verbose ";
         }
@@ -486,9 +528,22 @@ int run(int argc, char** argv) {
         // The Ray workers spawned by the job must also see the curator_ray package:
         // PYTHONPATH via runtime_env env_vars covers entrypoint and workers alike.
         std::string pythonpath = packaged ? "." : dir_name(pkg_dir);
+        std::string merged_pythonpath = pythonpath;
+        for (const auto& var : job_env) {
+            if (var.first == "PYTHONPATH" && !var.second.empty()) {
+                merged_pythonpath = pythonpath + ":" + var.second;
+            }
+        }
         payload << ", \"runtime_env\": {"
-                << "\"env_vars\": {\"PYTHONPATH\": \"" << json_escape(pythonpath)
-                << "\"}";
+                << "\"env_vars\": {"
+                << "\"PYTHONPATH\": \"" << json_escape(merged_pythonpath) << "\"";
+        for (const auto& var : job_env) {
+            if (var.first != "PYTHONPATH") {
+                payload << ", \"" << json_escape(var.first) << "\": \""
+                        << json_escape(var.second) << "\"";
+            }
+        }
+        payload << "}";
         if (packaged) {
             payload << ", \"working_dir\": \"" << json_escape(working_dir) << "\"";
         }
