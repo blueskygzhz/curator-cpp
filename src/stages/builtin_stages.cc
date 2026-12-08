@@ -16,6 +16,21 @@
 namespace curator {
 namespace {
 
+// ProcessingStage.runtime_env(): a Ray-format JSON object the executor forwards to the stage's
+// actors (upstream XennaStageAdapter.env_info). Read straight from the config object; empty when
+// the stage does not set one.
+std::string stage_runtime_env(const stage_detail::StageConfig& config) {
+    const std::string fragment = config.raw("runtime_env");
+    if (fragment.empty()) {
+        return "";
+    }
+    if (!detail::fragment_is_object(fragment)) {
+        throw std::invalid_argument(config.class_name() +
+                                    " config key 'runtime_env' must be an object");
+    }
+    return fragment;
+}
+
 // The CLI's --filter group as it appears in a stage config.
 DocumentFilterOptions document_filter_options(const std::string& fragment) {
     stage_detail::StageConfig entry("ScoreFilter filter", fragment);
@@ -78,13 +93,14 @@ ScoreFilterStage::ScoreFilterStage(const std::string& config_json)
     const stage_detail::StageConfig config("ScoreFilter", config_json);
     config.reject_unknown({"filters", "preset", "text_fields", "score_fields", "invert", "lang",
                            "name", "cpus", "gpus", "gpu_memory_gb", "batch_size", "num_workers",
-                           "num_workers_per_node"});
+                           "num_workers_per_node", "runtime_env"});
 
     // with_() keys first: they own the name and the resource/sizing knobs.
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
+    runtime_env_ = stage_runtime_env(config);
     resources_ = Resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
                            config.number("gpus", 0.0));
     if (config.has("batch_size")) {
@@ -191,11 +207,13 @@ TextLengthFilterStage::TextLengthFilterStage(const std::string& config_json)
     : ProcessingStage("TextLengthFilter") {
     const stage_detail::StageConfig config("TextLengthFilter", config_json);
     config.reject_unknown({"min_length", "max_length", "text_field", "name", "cpus", "gpus",
-                           "gpu_memory_gb", "batch_size", "num_workers", "num_workers_per_node"});
+                           "gpu_memory_gb", "batch_size", "num_workers", "num_workers_per_node",
+                           "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
+    runtime_env_ = stage_runtime_env(config);
     has_min_length_ = config.has("min_length");
     min_length_ = config.integer("min_length", 0);
     has_max_length_ = config.has("max_length");
@@ -240,11 +258,12 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
     : ProcessingStage("ExactDuplicates") {
     const stage_detail::StageConfig config("ExactDuplicates", config_json);
     config.reject_unknown({"text_field", "batch_size", "name", "cpus", "gpus", "gpu_memory_gb",
-                           "num_workers", "num_workers_per_node"});
+                           "num_workers", "num_workers_per_node", "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
+    runtime_env_ = stage_runtime_env(config);
     batch_size_ = config.integer("batch_size", 1);
     if (batch_size_ <= 0) {
         throw std::invalid_argument("batch_size must be positive");

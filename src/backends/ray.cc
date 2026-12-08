@@ -72,23 +72,58 @@ std::vector<std::pair<std::string, std::string>> merge_task_env(
     return env;
 }
 
-// Actor runtime env from the merged env pairs. Unset when there is nothing to inject: passing a
-// default-constructed RuntimeEnv still serialises an (invalid) runtime env spec, and Ray then fails
-// the actor with "its associated runtime env failed to be created".
+// Actor runtime env for one stage, mirroring the two upstream sources: the driver-wide env (the
+// merged executor-config runtime_env.env_vars plus --env-vars, which is this port's executor-level
+// knob) and XennaStageAdapter.env_info — the stage's own ProcessingStage.runtime_env(), forwarded
+// verbatim to that stage's actors and winning on key conflicts.
+//
+// Returns false when nothing is set: passing a default-constructed RuntimeEnv still serialises an
+// (invalid) runtime env spec, and Ray then fails the actor with "its associated runtime env failed
+// to be created".
 bool actor_runtime_env(const std::vector<std::pair<std::string, std::string>>& env,
-                       ray::RuntimeEnv* runtime_env) {
-    if (env.empty()) {
+                       const std::string& stage_runtime_env_json, ray::RuntimeEnv* runtime_env) {
+    JsonMap env_vars;
+    for (const auto& entry : env) {
+        env_vars[entry.first] = entry.second;
+    }
+    JsonMap other_fields;
+    if (!stage_runtime_env_json.empty()) {
+        for (const auto& field : decode_json_object(stage_runtime_env_json)) {
+            if (field.first == "env_vars") {
+                // Upstream replaces rather than deep-merges the stage's env_vars object; keep the
+                // driver-wide vars as the base so both sets reach the actor.
+                if (!detail::fragment_is_object(field.second)) {
+                    throw std::invalid_argument("stage runtime_env 'env_vars' must be an object");
+                }
+                for (const auto& var : decode_json_object(field.second)) {
+                    env_vars[var.first] = decode_json_string(var.second);
+                }
+            } else {
+                other_fields[field.first] = field.second;
+            }
+        }
+    }
+    if (env_vars.empty() && other_fields.empty()) {
         return false;
     }
-    std::string json = "{";
-    for (std::size_t i = 0; i < env.size(); ++i) {
-        if (i != 0) {
-            json.push_back(',');
+    if (!env_vars.empty()) {
+        std::string json = "{";
+        bool first = true;
+        for (const auto& var : env_vars) {
+            if (!first) {
+                json.push_back(',');
+            }
+            first = false;
+            json += encode_json_string(var.first) + ":" + encode_json_string(var.second);
         }
-        json += encode_json_string(env[i].first) + ":" + encode_json_string(env[i].second);
+        json.push_back('}');
+        runtime_env->SetJsonStr("env_vars", json);
     }
-    json.push_back('}');
-    runtime_env->SetJsonStr("env_vars", json);
+    for (const auto& field : other_fields) {
+        // pip / working_dir / conda / ... are Ray runtime_env plugins; pass them through as the
+        // raw JSON value they arrived as.
+        runtime_env->SetJsonStr(field.first, field.second);
+    }
     return true;
 }
 
@@ -128,6 +163,13 @@ RayExecutor::~RayExecutor() {
 void RayExecutor::init(const std::string& code_search_path) {
     ray::RayConfig config;
     config.code_search_path = {code_search_path};
+
+    // Upstream ray.init() job runtime env: keep Ray from overriding CUDA_VISIBLE_DEVICES so the
+    // executor manages accelerator env vars itself (backends/xenna/executor.py).
+    ray::RuntimeEnv job_runtime_env;
+    job_runtime_env.SetJsonStr("env_vars",
+                               "{\"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES\":\"1\"}");
+    config.runtime_env = job_runtime_env;
 
     // Two requirements verified against a live 2.60 cluster (both silent failures otherwise):
     //  * Token auth needs RAY_AUTH_MODE to select the loader; RAY_AUTH_TOKEN alone is ignored when
@@ -194,7 +236,8 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     std::vector<ray::ActorHandle<StageActor>> actors;
     actors.reserve(static_cast<std::size_t>(plan.num_workers));
     ray::RuntimeEnv runtime_env;
-    const bool has_runtime_env = actor_runtime_env(env_, &runtime_env);
+    const bool has_runtime_env =
+        actor_runtime_env(env_, plan.runtime_env_json, &runtime_env);
     for (long long index = 0; index < plan.num_workers; ++index) {
         auto creator = ray::Actor(StageActor::FactoryCreate);
         creator.SetName(plan.name + "-" + std::to_string(index)).SetMaxRestarts(0);

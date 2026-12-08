@@ -210,6 +210,19 @@ void check_exact_dedup() {
           "stage state persists across batches, like a single-worker stage");
 }
 
+void check_stage_runtime_env() {
+    std::shared_ptr<curator::ProcessingStage> stage = curator::build_stage(
+        "TextLengthFilter",
+        "{\"min_length\": 1, \"runtime_env\": {\"env_vars\": {\"K\": \"V\"}}}");
+    check(stage->runtime_env() == "{\"env_vars\": {\"K\": \"V\"}}",
+          "runtime_env must round-trip as the stage's Ray runtime env");
+    check(stage->has_num_workers() == false, "runtime_env must not affect worker sizing");
+    check(throws_invalid_argument([] {
+              curator::build_stage("TextLengthFilter", "{\"runtime_env\": \"nope\"}");
+          }),
+          "runtime_env must be an object");
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +235,7 @@ int main() {
         check_score_filter_sizing();
         check_text_length_filter();
         check_exact_dedup();
+        check_stage_runtime_env();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

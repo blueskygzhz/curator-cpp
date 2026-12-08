@@ -59,6 +59,10 @@ struct StagePlan {
     // node_count when set, otherwise one. Never 0.
     long long num_workers = 1;
     Resources resources;
+    // Stage-supplied Ray runtime env (ProcessingStage::runtime_env(), a raw JSON object fragment;
+    // empty when unset). Upstream's XennaStageAdapter.env_info forwards exactly this to the stage's
+    // actors, so it takes precedence over the driver-wide executor-config env.
+    std::string runtime_env_json;
 };
 
 // Builds the stage from the registry to validate its config and read its sizing, then derives the

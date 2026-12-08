@@ -74,6 +74,7 @@ else()
         "${CURATOR_ROOT}/src/stages/text/filters/histogram.cc"
         "${CURATOR_ROOT}/src/stages/text/filters/per_extension.cc"
         "${CURATOR_ROOT}/src/stages/text/filters/score_filter.cc"
+        "${CURATOR_ROOT}/src/backends/xenna/executor.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/resources.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/specs.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/utils/approx.cc")

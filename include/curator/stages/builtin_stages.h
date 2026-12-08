@@ -18,7 +18,8 @@ namespace curator {
 //
 // Every config object may also carry the ProcessingStage.with_() keys: "name", "cpus", "gpus",
 // "gpu_memory_gb" and "batch_size". They are validated by the base class, and "batch_size" doubles
-// as the stage's own worker batch size.
+// as the stage's own worker batch size. "runtime_env" (a Ray-format object) is the stage's
+// ProcessingStage.runtime_env(), which the executors forward to that stage's actors.
 
 // Upstream stages/score_filter ScoreFilter: scores the text field(s) and keeps the documents that
 // pass every filter. Config (JSON object):
@@ -66,6 +67,7 @@ public:
 
     std::string class_name() const override { return "TextLengthFilter"; }
     bool has_batch_size() const override { return false; }
+    std::string runtime_env() const override { return runtime_env_; }
     bool has_num_workers() const override { return has_num_workers_; }
     long long num_workers() const override { return num_workers_; }
     bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
@@ -78,6 +80,7 @@ private:
     bool has_max_length_ = false;
     long long max_length_ = 0;
     std::string text_field_;
+    std::string runtime_env_;
     bool has_num_workers_ = false;
     long long num_workers_ = 0;
     bool has_num_workers_per_node_ = false;
@@ -94,6 +97,7 @@ public:
     std::string class_name() const override { return "ExactDuplicates"; }
     bool has_batch_size() const override { return true; }
     long long batch_size() const override { return batch_size_; }
+    std::string runtime_env() const override { return runtime_env_; }
     bool has_num_workers() const override { return has_num_workers_; }
     long long num_workers() const override { return num_workers_; }
     bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
@@ -102,6 +106,7 @@ public:
 
 private:
     std::string text_field_;
+    std::string runtime_env_;
     long long batch_size_ = 1;
     std::unordered_set<std::string> seen_;
     bool has_num_workers_ = false;

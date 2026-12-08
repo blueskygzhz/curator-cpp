@@ -3,6 +3,7 @@
 #include "curator/backends/pipeline_spec.h"
 
 #include "curator/backends/utils.h"
+#include "curator/backends/xenna/executor.h"
 #include "curator/stages/config_json.h"
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/registry.h"
@@ -126,31 +127,36 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
     for (const StageSpec& spec : specs) {
         // The driver builds the stage once: an invalid config must fail before anything is
         // submitted, and the plan's sizing comes from the stage itself (not a second parser).
-        // The num_workers / num_workers_per_node conflict is rejected by the stage constructor,
-        // like upstream's validate_worker_sizing at stage build time.
         const std::shared_ptr<ProcessingStage> stage = build_stage(spec.class_name, spec.config_json);
-        if (stage->has_num_workers() && stage->has_num_workers_per_node()) {
-            throw std::invalid_argument("Stage " + spec.name +
-                                        " sets both num_workers() and num_workers_per_node. Use only "
-                                        "one worker sizing option.");
-        }
+        // XennaExecutor.execute() sizing block, in upstream order (validate_xenna_stage_sizing):
+        // a stage may not set num_workers inside its own stage spec, the per-node value from the
+        // stage method and the legacy spec key are mutually exclusive, and num_workers() conflicts
+        // with either per-node source.
+        const std::string stage_spec_json = stage->xenna_stage_spec();
+        const JsonMap stage_spec = decode_json_object(stage_spec_json.empty() ? "{}" : stage_spec_json);
+        const XennaStageSizing sizing =
+            validate_xenna_stage_sizing(spec.name, stage_spec, stage->has_num_workers(),
+                                        stage->num_workers(), stage->has_num_workers_per_node(),
+                                        stage->num_workers_per_node());
 
         StagePlan plan;
         plan.name = spec.name;
         plan.class_name = spec.class_name;
         plan.config_json = spec.config_json;
         plan.batch_size = (stage->has_batch_size() && stage->batch_size() > 0) ? stage->batch_size() : 1;
-        if (stage->has_num_workers()) {
-            if (stage->num_workers() < 1) {
+        if (sizing.has_num_workers) {
+            if (sizing.num_workers < 1) {
                 throw std::invalid_argument("Stage " + spec.name +
                                             " num_workers() must be at least 1");
             }
-            plan.num_workers = stage->num_workers();
-        } else if (stage->has_num_workers_per_node()) {
-            plan.num_workers = get_num_workers_for_nodes(stage->num_workers_per_node(), node_count,
+            plan.num_workers = sizing.num_workers;
+        } else if (sizing.has_num_workers_per_node) {
+            plan.num_workers = get_num_workers_for_nodes(sizing.num_workers_per_node, node_count,
                                                          spec.name);
         }
         plan.resources = stage->resources();
+        // XennaStageAdapter.env_info: the stage's own runtime_env is what its actors receive.
+        plan.runtime_env_json = stage->runtime_env();
         plans.push_back(plan);
     }
     return plans;
