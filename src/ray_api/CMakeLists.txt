@@ -108,3 +108,18 @@ endforeach()
 # The driver links the worker library for the RAY_REMOTE function pointer;
 # Ray workers run the same implementation loaded via code_search_path.
 target_link_libraries(curator-ray-api PRIVATE curator-ray-worker)
+
+# Minimal in-process check for StageActor's setup/run retry and restart-signal behaviour
+# (ray_worker.cc): Init()/ProcessBatch() are plain C++ methods with no Ray dependency of their
+# own, so this calls them directly against a deliberately-flaky stage and needs no live Ray
+# runtime, only the already-built curator-ray-worker library.
+get_filename_component(CURATOR_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" ABSOLUTE)
+add_executable(curator-ray-api-retry-test stage_actor_retry_test.cc)
+target_include_directories(curator-ray-api-retry-test PRIVATE "${CURATOR_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(curator-ray-api-retry-test PRIVATE curator-ray-worker)
+target_compile_definitions(curator-ray-api-retry-test PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+set_target_properties(curator-ray-api-retry-test PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN")

@@ -255,14 +255,27 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     // processes at the same time, which is exactly what the upstream pool's slots mean.
     const long long slots = stage_slots_per_actor(plan, pipeline_);
     const bool ignore_failures = stage_ignore_failures(plan, pipeline_);
-    std::vector<ray::ActorHandle<StageActor>> actors;
-    actors.reserve(static_cast<std::size_t>(plan.num_workers));
+    // The retry config every actor of this stage gets at construction (ray_api/stage_actor.h):
+    // cosmos_xenna's num_setup_retries / num_run_retries / restart_workers_on_failure, resolved
+    // the same way stage_slots_per_actor and stage_ignore_failures already are.
+    const std::string retry_config_json =
+        std::string("{\"num_setup_attempts\":") +
+        std::to_string(stage_num_setup_attempts(plan, pipeline_)) +
+        ",\"num_run_attempts\":" + std::to_string(stage_num_run_attempts(plan, pipeline_)) +
+        ",\"ignore_failures\":" + (ignore_failures ? "true" : "false") +
+        ",\"reset_workers_on_failure\":" +
+        (stage_reset_workers_on_failure(plan, pipeline_) ? "true" : "false") + "}";
     ray::RuntimeEnv runtime_env;
     const bool has_runtime_env =
         actor_runtime_env(env_, plan.runtime_env_json, &runtime_env);
-    for (long long index = 0; index < plan.num_workers; ++index) {
+    // Generation suffix on the actor name: a replaced actor (see restart_slot below) must not
+    // collide with the name of the one it is killing, which Ray may not have released yet.
+    std::vector<long long> generation(static_cast<std::size_t>(plan.num_workers), 0);
+    const auto create_actor = [&](std::size_t slot) {
         auto creator = ray::Actor(StageActor::FactoryCreate);
-        creator.SetName(plan.name + "-" + std::to_string(index)).SetMaxRestarts(0);
+        creator.SetName(plan.name + "-" + std::to_string(slot) + "-g" +
+                        std::to_string(generation[slot]))
+            .SetMaxRestarts(0);
         if (slots > 1) {
             creator.SetMaxConcurrency(static_cast<int>(slots));
         }
@@ -275,7 +288,12 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
         if (has_runtime_env) {
             creator.SetRuntimeEnv(runtime_env);
         }
-        actors.push_back(creator.Remote(plan.class_name, plan.config_json));
+        return creator.Remote(plan.class_name, plan.config_json, retry_config_json);
+    };
+    std::vector<ray::ActorHandle<StageActor>> actors;
+    actors.reserve(static_cast<std::size_t>(plan.num_workers));
+    for (long long index = 0; index < plan.num_workers; ++index) {
+        actors.push_back(create_actor(static_cast<std::size_t>(index)));
     }
 
     // Round-robin assignment keeps every actor busy while the output order stays a pure function of
@@ -285,6 +303,7 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     std::vector<std::size_t> in_flight_index;
     const std::size_t window = std::max<std::size_t>(1, options_.max_in_flight_per_stage);
     long long failures = 0;
+    std::vector<bool> restart_needed(actors.size(), false);
 
     const auto drain_front = [&](bool blocking) {
         while (!in_flight.empty() && (blocking || in_flight.size() >= window)) {
@@ -302,6 +321,15 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
             in_flight_index.erase(in_flight_index.begin());
             if (has_prefix(result, "OK\n")) {
                 outputs[index] = result.substr(3);
+            } else if (has_prefix(result, "ERRRESTART\n")) {
+                // StageSpec.reset_workers_on_failure under ignore_failures: drop the batch like any
+                // other ignored failure, and flag this actor's slot for replacement
+                // (cosmos_xenna.ray_utils.actor_pool deletes the worker group on this signal).
+                ++failures;
+                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
+                          << " failed, restarting worker: " << result.substr(11) << "\n";
+                outputs[index].clear();
+                restart_needed[index % actors.size()] = true;
             } else if (has_prefix(result, "ERR\n")) {
                 ++failures;
                 std::cerr << "curator-ray-api: " << plan.name << " batch " << index
@@ -324,8 +352,31 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
         }
     };
 
+    // Replaces every actor flagged by a prior ERRRESTART result. Forces a full drain of whatever
+    // is still in flight first: round-robin assignment means another already-submitted batch can
+    // be running on the very actor being replaced, and killing it out from under that call would
+    // orphan the future. Restarts are an exceptional path (ignore_failures + a batch that still
+    // failed after its retries), so stalling the pool briefly here is an acceptable trade for not
+    // having to track in-flight tasks per actor slot.
+    const auto replace_restarted_actors = [&]() {
+        if (std::find(restart_needed.begin(), restart_needed.end(), true) == restart_needed.end()) {
+            return;
+        }
+        drain_front(true);
+        for (std::size_t slot = 0; slot < actors.size(); ++slot) {
+            if (!restart_needed[slot]) {
+                continue;
+            }
+            actors[slot].Kill();
+            ++generation[slot];
+            actors[slot] = create_actor(slot);
+            restart_needed[slot] = false;
+        }
+    };
+
     for (std::size_t index = 0; index < stage_batches.size(); ++index) {
         drain_front(false);
+        replace_restarted_actors();
         auto& actor = actors[index % actors.size()];
         in_flight.push_back(actor.Task(&StageActor::ProcessBatch).Remote(std::move(stage_batches[index])));
         in_flight_index.push_back(index);
@@ -333,6 +384,7 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     while (!in_flight.empty()) {
         drain_front(true);
     }
+    replace_restarted_actors();
 
     for (auto& actor : actors) {
         actor.Kill();

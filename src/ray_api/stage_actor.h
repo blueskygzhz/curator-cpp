@@ -21,7 +21,15 @@ class StageActor {
 public:
     // Actor factory: libray_api requires this exact form (a static function returning a plain
     // pointer). RAY_REMOTE(RAY_FUNC(Class::Member)) and RAY_REMOTE(&Class::Class) do not compile.
-    static StageActor* FactoryCreate(std::string class_name, std::string config_json);
+    //
+    // retry_config_json carries the effective per-stage knobs the driver already resolved
+    // (stage_num_setup_attempts / stage_num_run_attempts / stage_ignore_failures /
+    // stage_reset_workers_on_failure in backends/pipeline_spec.h): a JSON object
+    // {"num_setup_attempts":N,"num_run_attempts":N,"ignore_failures":bool,
+    //  "reset_workers_on_failure":bool}. Passed as a plain string, like class_name/config_json,
+    // because this is a msgpack actor-creation argument.
+    static StageActor* FactoryCreate(std::string class_name, std::string config_json,
+                                     std::string retry_config_json);
 
     ~StageActor();
 
@@ -30,19 +38,27 @@ public:
     std::string Init();
 
     // Runs one batch (JSONL text) through process_data, after setup() when Init has not done it.
-    // Returns "OK\n<output JSONL>" or "ERR\n<message>". Failures are returned rather than thrown so
-    // one bad batch cannot abort the worker process.
+    // Returns "OK\n<output JSONL>", "ERR\n<message>" (failed, no restart needed) or
+    // "ERRRESTART\n<message>" (failed and, per reset_workers_on_failure, this actor must be
+    // replaced before further batches are assigned to its slot). Failures are returned rather
+    // than thrown so one bad batch cannot abort the worker process.
     std::string ProcessBatch(std::string batch_jsonl);
 
 private:
-    StageActor(std::string class_name, std::string config_json);
+    StageActor(std::string class_name, std::string config_json, std::string retry_config_json);
 
     // One-time hooks before this actor's first batch: setup_on_node then setup, in the upstream
-    // XennaStageAdapter order. See ray_worker.cc for why the ids are empty.
+    // XennaStageAdapter order. See ray_worker.cc for why the ids are empty. setup() is retried
+    // num_setup_attempts_ times (cosmos_xenna.ray_utils.stage_worker._perform_setup_in_thread);
+    // setup_on_node() always runs once (upstream's num_node_setup_retries is hardcoded to 1).
     void Setup();
 
     std::string class_name_;
     std::string config_json_;
+    long long num_setup_attempts_ = 1;
+    long long num_run_attempts_ = 1;
+    bool ignore_failures_ = false;
+    bool reset_workers_on_failure_ = false;
     std::string error_;  // non-empty when construction or setup failed
     // Opaque so this header does not pull in curator/ transitively; see ray_worker.cc.
     std::shared_ptr<curator::ProcessingStage> stage_;
