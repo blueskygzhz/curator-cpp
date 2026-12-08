@@ -2,6 +2,8 @@
 // stages on a worker from a class name plus a JSON config, so a rebuilt stage must behave exactly
 // like the stage the driver planned with.
 
+#include "curator/backends/pipeline_spec.h"
+#include "curator/backends/utils.h"
 #include "curator/stages/builtin_stages.h"
 #include "curator/stages/registry.h"
 #include "curator/stages/text/filters/factory.h"
@@ -223,6 +225,54 @@ void check_stage_runtime_env() {
           "runtime_env must be an object");
 }
 
+void check_pipeline_options() {
+    // XennaExecutor._get_pipeline_config: absent keys keep the upstream defaults, present ones win.
+    const curator::PipelineOptions defaults =
+        curator::read_pipeline_options(curator::decode_json_object("{}"));
+    check(defaults.execution_mode == curator::ExecutionMode::kStreaming &&
+              defaults.logging_interval_s == 60 && !defaults.ignore_failures &&
+              defaults.cpu_allocation_percentage == 0.95 && defaults.autoscale_interval_s == 180.0,
+          "absent pipeline keys must keep the Xenna defaults");
+
+    const curator::PipelineOptions configured = curator::read_pipeline_options(
+        curator::decode_json_object("{\"execution_mode\": \"batch\", \"logging_interval\": 5, "
+                                    "\"ignore_failures\": true, \"cpu_allocation_percentage\": "
+                                    "0.5, \"autoscale_interval_s\": 30}"));
+    check(configured.execution_mode == curator::ExecutionMode::kBatch &&
+              configured.logging_interval_s == 5 && configured.ignore_failures &&
+              configured.cpu_allocation_percentage == 0.5 && configured.autoscale_interval_s == 30.0,
+          "present pipeline keys must override the defaults");
+    check(throws_invalid_argument([] {
+              curator::read_pipeline_options(
+                  curator::decode_json_object("{\"execution_mode\": \"nope\"}"));
+          }),
+          "an unknown execution_mode must be rejected");
+
+    // StageSpec's Optional fields: set in the stage spec, else the pipeline/cosmos_xenna default.
+    // No builtin stage emits these keys, so the fallback is exercised on a hand-built plan.
+    curator::StagePlan plan;
+    plan.name = "tuned";
+    plan.has_slots_per_actor = true;
+    plan.slots_per_actor = 4;
+    plan.has_ignore_failures = true;
+    plan.ignore_failures = true;
+    check(curator::stage_slots_per_actor(curator::StagePlan(), defaults) == 2 &&
+              curator::stage_num_setup_attempts(curator::StagePlan(), defaults) == 1 &&
+              curator::stage_worker_restart_interval_m(curator::StagePlan(), defaults) == 1 &&
+              curator::stage_worker_max_lifetime_m(curator::StagePlan(), defaults) == 0,
+          "an unset stage spec knob must keep the cosmos_xenna default");
+    check(curator::stage_slots_per_actor(plan, defaults) == 4 &&
+              curator::stage_ignore_failures(plan, defaults),
+          "a stage spec knob must win over the pipeline default");
+
+    // ignore_failures is the one knob whose default comes from the pipeline config.
+    curator::PipelineOptions lenient = defaults;
+    lenient.ignore_failures = true;
+    check(!curator::stage_ignore_failures(curator::StagePlan(), defaults) &&
+              curator::stage_ignore_failures(curator::StagePlan(), lenient),
+          "stage ignore_failures must fall back to the pipeline ignore_failures");
+}
+
 }  // namespace
 
 int main() {
@@ -236,6 +286,7 @@ int main() {
         check_text_length_filter();
         check_exact_dedup();
         check_stage_runtime_env();
+        check_pipeline_options();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

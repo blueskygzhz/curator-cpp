@@ -39,11 +39,31 @@ std::string StageActor::Init() {
         error_ = std::string("cannot build stage ") + class_name_ + ": " + error.what();
         return error_;
     }
-    return "";
+    try {
+        Setup();
+    } catch (const std::exception& error) {
+        error_ = std::string("stage ") + class_name_ + " setup failed: " + error.what();
+    }
+    return error_;
+}
+
+// XennaStageAdapter.setup_on_node / setup for one actor: one worker per actor here, so both hooks
+// run on this actor before its first batch, node first (the upstream order).
+void StageActor::Setup() {
+    if (initialized_ || !stage_) {
+        return;
+    }
+    // libray_api exposes neither the acting node's id nor this actor's worker id, so the hooks get
+    // an empty id: the upstream WorkerMetadata/NodeInfo objects are not available through the C++
+    // API. Stages that only need the hook to run (polling a node-local cache, opening the stage's
+    // own resources) work unchanged; a stage keying off the id cannot be served.
+    stage_->setup_on_node("");
+    stage_->setup("");
+    initialized_ = true;
 }
 
 std::string StageActor::ProcessBatch(std::string batch_jsonl) {
-    if (!stage_) {
+    if (!stage_ || !error_.empty()) {
         const std::string build_error = Init();
         if (!build_error.empty()) {
             return "ERR\n" + build_error;
@@ -51,11 +71,7 @@ std::string StageActor::ProcessBatch(std::string batch_jsonl) {
     }
     curator::ProcessingStage* stage = stage_.get();
     try {
-        if (!initialized_) {
-            // setup() runs once per worker, like the upstream actor-level hook.
-            stage->setup("");
-            initialized_ = true;
-        }
+        Setup();
         std::istringstream input(batch_jsonl);
         curator::DocumentBatch batch = curator::read_jsonl(input);
         const std::vector<std::string> columns = batch.columns;

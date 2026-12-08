@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "curator/backends/utils.h"
 #include "curator/stages/base.h"
 
 namespace curator {
@@ -47,6 +48,24 @@ PipelineDescription parse_pipeline_description(const std::string& json);
 // Reads and parses a pipeline description file. Throws std::invalid_argument when it cannot be read.
 PipelineDescription read_pipeline_description(const std::string& path);
 
+// XennaExecutor._default_pipeline_config() as the driver applies it: upstream reads these keys
+// from the executor config and hands them to cosmos_xenna's PipelineConfig.
+enum class ExecutionMode { kStreaming = 0, kBatch = 1 };
+
+struct PipelineOptions {
+    ExecutionMode execution_mode = ExecutionMode::kStreaming;
+    long long logging_interval_s = 60;
+    bool ignore_failures = false;
+    double cpu_allocation_percentage = 0.95;
+    double autoscale_interval_s = 180.0;
+};
+
+// XennaExecutor._get_pipeline_config() over a driver config object: present keys override the
+// defaults, absent keys fall back to them, unknown keys are ignored (the upstream config is a
+// plain dict). Throws std::invalid_argument for a present key with the wrong type, and for an
+// execution_mode other than "streaming"/"batch".
+PipelineOptions read_pipeline_options(const JsonMap& config);
+
 // One stage ready for execution: the spec plus everything the executor needs to size the actor
 // pool, without the stage object itself (the driver never runs the stage).
 struct StagePlan {
@@ -63,13 +82,42 @@ struct StagePlan {
     // empty when unset). Upstream's XennaStageAdapter.env_info forwards exactly this to the stage's
     // actors, so it takes precedence over the driver-wide executor-config env.
     std::string runtime_env_json;
+    // The cosmos_xenna StageSpec knobs upstream copies out of each stage's stage spec (Optional
+    // upstream, so each keeps a has_* flag; None means "take the pipeline default").
+    bool has_num_setup_attempts_python = false;
+    long long num_setup_attempts_python = 0;
+    bool has_num_run_attempts_python = false;
+    long long num_run_attempts_python = 0;
+    bool has_ignore_failures = false;
+    bool ignore_failures = false;
+    bool has_reset_workers_on_failure = false;
+    bool reset_workers_on_failure = false;
+    bool has_slots_per_actor = false;
+    long long slots_per_actor = 0;
+    bool has_worker_max_lifetime_m = false;
+    long long worker_max_lifetime_m = 0;
+    bool has_worker_restart_interval_m = false;
+    long long worker_restart_interval_m = 0;
+    bool has_max_setup_failure_percentage = false;
+    double max_setup_failure_percentage = 0.0;
 };
 
 // Builds the stage from the registry to validate its config and read its sizing, then derives the
 // plan. node_count feeds num_workers_per_node (the C++ Ray API has no node list, so the cluster size
-// is a driver option). Throws std::invalid_argument for an unknown class, a bad config, or both
-// num_workers() and num_workers_per_node() being set (what upstream's executor rejects).
+// is a driver option). Throws std::invalid_argument for an unknown class, a bad config, or the
+// worker-sizing conflicts upstream's XennaExecutor.execute() rejects.
 std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long long node_count);
+
+// Effective per-stage value: the spec's own knob when set, else the pipeline default (upstream
+// StageSpec.override_with_pipeline_params fills the None fields from PipelineConfig).
+long long stage_num_setup_attempts(const StagePlan& plan, const PipelineOptions& options);
+long long stage_num_run_attempts(const StagePlan& plan, const PipelineOptions& options);
+bool stage_ignore_failures(const StagePlan& plan, const PipelineOptions& options);
+bool stage_reset_workers_on_failure(const StagePlan& plan, const PipelineOptions& options);
+long long stage_slots_per_actor(const StagePlan& plan, const PipelineOptions& options);
+long long stage_worker_max_lifetime_m(const StagePlan& plan, const PipelineOptions& options);
+long long stage_worker_restart_interval_m(const StagePlan& plan, const PipelineOptions& options);
+double stage_max_setup_failure_percentage(const StagePlan& plan, const PipelineOptions& options);
 
 // Splits JSONL text into consecutive chunks of at most batch_size records (blank lines are dropped).
 // Records travel as JSONL between the driver and the workers, so this is how a stage's batch_size

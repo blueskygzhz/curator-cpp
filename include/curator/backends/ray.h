@@ -43,6 +43,14 @@ struct RayExecutorOptions {
     // Batches each actor may have in flight. The pool stays saturated without buffering the whole
     // input, like the bounded queues of the upstream streaming pipeline.
     std::size_t max_in_flight_per_stage = 8;
+    // XennaExecutor config keys (see read_pipeline_options). Absent in the merged executor config
+    // means the upstream defaults; when an executor config is supplied, its keys are read from it.
+    // execution_mode is reported only: this driver runs every stage as a barrier over its input
+    // (Xenna's BATCH mode), and the streaming scheduler is not part of libray_api.
+    PipelineOptions pipeline;
+    // True when the merged executor config carried at least one pipeline key, so `pipeline` holds
+    // config values rather than the defaults.
+    bool has_pipeline_config = false;
     bool verbose = false;
 };
 
@@ -86,7 +94,12 @@ private:
     std::vector<std::string> run_stage(const StagePlan& plan, const std::vector<std::string>& batches,
                                        StageRunStats* stats);
 
+    // Resolved pipeline knobs (options_.pipeline, or the Xenna defaults when no executor config
+    // supplied them).
+    const PipelineOptions& pipeline_options() const { return pipeline_; }
+
     RayExecutorOptions options_;
+    PipelineOptions pipeline_;
     std::vector<std::pair<std::string, std::string>> env_;
     bool initialized_;
 };

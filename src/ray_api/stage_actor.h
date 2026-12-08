@@ -25,7 +25,8 @@ public:
 
     ~StageActor();
 
-    // Builds the stage (once) and runs its per-worker setup hook. Returns "" or an error message.
+    // Builds the stage (once) and runs its per-node + per-worker setup hooks. Returns "" or an
+    // error message.
     std::string Init();
 
     // Runs one batch (JSONL text) through process_data, after setup() when Init has not done it.
@@ -35,6 +36,10 @@ public:
 
 private:
     StageActor(std::string class_name, std::string config_json);
+
+    // One-time hooks before this actor's first batch: setup_on_node then setup, in the upstream
+    // XennaStageAdapter order. See ray_worker.cc for why the ids are empty.
+    void Setup();
 
     std::string class_name_;
     std::string config_json_;

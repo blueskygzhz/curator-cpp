@@ -78,6 +78,48 @@ PipelineBody parse_body(const std::string& json) {
 
 }  // namespace
 
+PipelineOptions read_pipeline_options(const JsonMap& config) {
+    // XennaExecutor._get_pipeline_config: a present key wins, an absent one keeps the default, and
+    // an unknown key is ignored (the upstream config is a plain dict).
+    const auto value_of = [&config](const char* key) { return xenna_pipeline_config(&config, key); };
+
+    PipelineOptions options;
+    const std::string mode = value_of("execution_mode");
+    if (detail::fragment_is_string(mode)) {
+        const std::string decoded = decode_json_string(mode);
+        if (decoded == "streaming") {
+            options.execution_mode = ExecutionMode::kStreaming;
+        } else if (decoded == "batch") {
+            options.execution_mode = ExecutionMode::kBatch;
+        } else {
+            throw std::invalid_argument("execution_mode must be 'streaming' or 'batch', got '" +
+                                        decoded + "'");
+        }
+    } else if (!detail::fragment_is_null(mode)) {
+        throw std::invalid_argument("pipeline config 'execution_mode' must be a string");
+    }
+    const auto number_of = [](const char* key, const std::string& fragment, const char* target) {
+        if (!detail::fragment_is_number(fragment)) {
+            throw std::invalid_argument(std::string("pipeline config '") + key + "' must be " +
+                                        target);
+        }
+        return detail::fragment_to_double(fragment);
+    };
+    options.logging_interval_s = static_cast<long long>(
+        number_of("logging_interval", value_of("logging_interval"), "a number"));
+    const std::string ignore = value_of("ignore_failures");
+    if (ignore != "true" && ignore != "false") {
+        throw std::invalid_argument("pipeline config 'ignore_failures' must be a boolean");
+    }
+    options.ignore_failures = ignore == "true";
+    options.cpu_allocation_percentage = number_of("cpu_allocation_percentage",
+                                                  value_of("cpu_allocation_percentage"),
+                                                  "a number");
+    options.autoscale_interval_s =
+        number_of("autoscale_interval_s", value_of("autoscale_interval_s"), "a number");
+    return options;
+}
+
 PipelineDescription parse_pipeline_description(const std::string& json) {
     const PipelineBody body = parse_body(json);
 
@@ -157,9 +199,96 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
         plan.resources = stage->resources();
         // XennaStageAdapter.env_info: the stage's own runtime_env is what its actors receive.
         plan.runtime_env_json = stage->runtime_env();
+
+        // StageSpec's Optional knobs, copied verbatim from the stage spec (StageSpec(...) in
+        // XennaExecutor.execute()); None stays a has_* = false so the pipeline default applies.
+        const auto optional_int = [&](const char* key, bool* has, long long* out) {
+            const auto it = stage_spec.find(key);
+            if (it == stage_spec.end() || detail::fragment_is_null(it->second)) {
+                return;
+            }
+            if (!detail::fragment_is_int(it->second)) {
+                throw std::invalid_argument("Stage " + spec.name + " stage spec key '" + key +
+                                            "' must be an integer");
+            }
+            *has = true;
+            *out = detail::fragment_to_int(it->second);
+        };
+        const auto optional_bool = [&](const char* key, bool* has, bool* out) {
+            const auto it = stage_spec.find(key);
+            if (it == stage_spec.end() || detail::fragment_is_null(it->second)) {
+                return;
+            }
+            if (it->second != "true" && it->second != "false") {
+                throw std::invalid_argument("Stage " + spec.name + " stage spec key '" + key +
+                                            "' must be a boolean");
+            }
+            *has = true;
+            *out = it->second == "true";
+        };
+        optional_int("num_setup_attempts_python", &plan.has_num_setup_attempts_python,
+                     &plan.num_setup_attempts_python);
+        optional_int("num_run_attempts_python", &plan.has_num_run_attempts_python,
+                     &plan.num_run_attempts_python);
+        optional_bool("ignore_failures", &plan.has_ignore_failures, &plan.ignore_failures);
+        optional_bool("reset_workers_on_failure", &plan.has_reset_workers_on_failure,
+                      &plan.reset_workers_on_failure);
+        optional_int("slots_per_actor", &plan.has_slots_per_actor, &plan.slots_per_actor);
+        optional_int("worker_max_lifetime_m", &plan.has_worker_max_lifetime_m,
+                     &plan.worker_max_lifetime_m);
+        optional_int("worker_restart_interval_m", &plan.has_worker_restart_interval_m,
+                     &plan.worker_restart_interval_m);
+        const auto setup_failure_it = stage_spec.find("max_setup_failure_percentage");
+        if (setup_failure_it != stage_spec.end() &&
+            !detail::fragment_is_null(setup_failure_it->second)) {
+            if (!detail::fragment_is_number(setup_failure_it->second)) {
+                throw std::invalid_argument("Stage " + spec.name +
+                                            " stage spec key 'max_setup_failure_percentage' must "
+                                            "be a number");
+            }
+            plan.has_max_setup_failure_percentage = true;
+            plan.max_setup_failure_percentage = detail::fragment_to_double(setup_failure_it->second);
+        }
         plans.push_back(plan);
     }
     return plans;
+}
+
+// The eight Optional StageSpec fields, with the pipeline-config fallback upstream's
+// StageSpec.override_with_pipeline_params applies. cosmos_xenna's PipelineConfig defaults are
+// num_setup_attempts_python=1, num_run_attempts_python=1, the two failure flags false,
+// slots_per_actor=2, worker_max_lifetime_m=0, worker_restart_interval_m=1 and no
+// max_setup_failure_percentage.
+long long stage_num_setup_attempts(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_num_setup_attempts_python ? plan.num_setup_attempts_python : 1;
+}
+
+long long stage_num_run_attempts(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_num_run_attempts_python ? plan.num_run_attempts_python : 1;
+}
+
+bool stage_ignore_failures(const StagePlan& plan, const PipelineOptions& options) {
+    return plan.has_ignore_failures ? plan.ignore_failures : options.ignore_failures;
+}
+
+bool stage_reset_workers_on_failure(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_reset_workers_on_failure ? plan.reset_workers_on_failure : false;
+}
+
+long long stage_slots_per_actor(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_slots_per_actor ? plan.slots_per_actor : 2;
+}
+
+long long stage_worker_max_lifetime_m(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_worker_max_lifetime_m ? plan.worker_max_lifetime_m : 0;
+}
+
+long long stage_worker_restart_interval_m(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_worker_restart_interval_m ? plan.worker_restart_interval_m : 1;
+}
+
+double stage_max_setup_failure_percentage(const StagePlan& plan, const PipelineOptions&) {
+    return plan.has_max_setup_failure_percentage ? plan.max_setup_failure_percentage : 0.0;
 }
 
 std::vector<std::string> split_jsonl_batches(const std::string& jsonl, long long batch_size) {

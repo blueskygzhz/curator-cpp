@@ -36,8 +36,13 @@ std::string read_file(const std::string& path) {
 }
 
 // Executor-config env_vars -> ordered env pairs (--env-vars merged last upstream).
+//
+// The merged config is the same object upstream's XennaExecutor receives, so its pipeline keys
+// (execution_mode, logging_interval, ignore_failures, cpu_allocation_percentage,
+// autoscale_interval_s) are read from it here with _get_pipeline_config semantics.
 std::vector<std::pair<std::string, std::string>> merge_task_env(
-    const JsonMap* base_config, const JsonMap* override_config, const std::string& env_vars) {
+    const JsonMap* base_config, const JsonMap* override_config, const std::string& env_vars,
+    PipelineOptions* pipeline, bool* has_pipeline_config) {
     const JsonMap merged = merge_executor_configs(base_config, override_config);
 
     warn_on_env_var_override(base_config, &merged);
@@ -67,6 +72,17 @@ std::vector<std::pair<std::string, std::string>> merge_task_env(
         // --env-vars JSON object, merged last (wins over config env_vars).
         for (const auto& var : decode_json_object(env_vars)) {
             env.emplace_back(var.first, decode_json_string(var.second));
+        }
+    }
+
+    // Pipeline-level knobs live in the same config object upstream hands to XennaExecutor.
+    *pipeline = read_pipeline_options(merged);
+    *has_pipeline_config = false;
+    for (const char* key : {"execution_mode", "logging_interval", "ignore_failures",
+                            "cpu_allocation_percentage", "autoscale_interval_s"}) {
+        if (merged.find(key) != merged.end()) {
+            *has_pipeline_config = true;
+            break;
         }
     }
     return env;
@@ -151,7 +167,9 @@ RayExecutor::RayExecutor(const RayExecutorOptions& options)
         override_config = decode_json_object(read_file(options_.executor_config));
         override_ptr = &override_config;
     }
-    env_ = merge_task_env(base_ptr, override_ptr, options_.env_vars);
+    env_ = merge_task_env(base_ptr, override_ptr, options_.env_vars, &options_.pipeline,
+                          &options_.has_pipeline_config);
+    pipeline_ = options_.pipeline;
 }
 
 RayExecutor::~RayExecutor() {
@@ -233,6 +251,10 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     }
 
     // One actor pool: num_workers actors, each rebuilding the stage from name + config.
+    // StageSpec.slots_per_actor becomes the actor's max_concurrency: the number of batches one actor
+    // processes at the same time, which is exactly what the upstream pool's slots mean.
+    const long long slots = stage_slots_per_actor(plan, pipeline_);
+    const bool ignore_failures = stage_ignore_failures(plan, pipeline_);
     std::vector<ray::ActorHandle<StageActor>> actors;
     actors.reserve(static_cast<std::size_t>(plan.num_workers));
     ray::RuntimeEnv runtime_env;
@@ -241,6 +263,9 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     for (long long index = 0; index < plan.num_workers; ++index) {
         auto creator = ray::Actor(StageActor::FactoryCreate);
         creator.SetName(plan.name + "-" + std::to_string(index)).SetMaxRestarts(0);
+        if (slots > 1) {
+            creator.SetMaxConcurrency(static_cast<int>(slots));
+        }
         // The stage's Resources are the actor options, like the upstream stage spec (cpus defaults
         // to 1.0; GPU quantities only when the stage asks for a device).
         creator.SetResource("CPU", plan.resources.cpus);
@@ -281,11 +306,20 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
                 ++failures;
                 std::cerr << "curator-ray-api: " << plan.name << " batch " << index
                           << " failed: " << result.substr(4) << "\n";
+                if (ignore_failures) {
+                    // StageSpec.ignore_failures: the batch does not stop the pipeline. Drop it like
+                    // the upstream pool does with a failed task, rather than forwarding input the
+                    // stage already rejected.
+                    outputs[index].clear();
+                }
             } else {
                 ++failures;
                 std::cerr << "curator-ray-api: " << plan.name << " batch " << index
                           << " returned an unexpected result (" << result.size()
                           << " bytes): " << result.substr(0, 200) << "\n";
+                if (ignore_failures) {
+                    outputs[index].clear();
+                }
             }
         }
     };
@@ -304,9 +338,12 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
         actor.Kill();
     }
 
-    if (failures != 0) {
+    if (failures != 0 && !ignore_failures) {
         throw std::runtime_error(plan.name + ": " + std::to_string(failures) + "/" +
                                  std::to_string(outputs.size()) + " batches failed");
+    }
+    if (failures != 0) {
+        stats->failures = failures;
     }
 
     stage_batches.clear();
@@ -328,6 +365,14 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     }
     std::vector<StageRunStats> collected;
     collected.reserve(plans.size());
+    if (options_.verbose) {
+        // XennaExecutor logs the resolved execution mode before running (and applies the other
+        // knobs: per-stage slots, ignore_failures). Streaming and batch scheduling both run the
+        // stages over their whole input here, so the mode is reported, not switched on.
+        std::cerr << "curator-ray-api: execution mode "
+                  << (pipeline_.execution_mode == ExecutionMode::kBatch ? "BATCH" : "STREAMING")
+                  << " (stages run one after another)\n";
+    }
     std::vector<std::string> current = batches;
     for (std::size_t index = 0; index < plans.size(); ++index) {
         collected.push_back(StageRunStats());
