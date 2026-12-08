@@ -304,6 +304,33 @@ void check_pipeline_options() {
           "stage ignore_failures must fall back to the pipeline ignore_failures");
 }
 
+void check_pipeline_stage_spec() {
+    // A JSON stage's "stage_spec" object sets the per-stage retry/restart knobs; a stage without one
+    // keeps the Xenna defaults, and a non-object stage_spec is rejected.
+    const curator::PipelineOptions defaults =
+        curator::read_pipeline_options(curator::decode_json_object("{}"));
+    const std::vector<curator::StageSpec> specs = curator::parse_pipeline_description(
+        "{\"stages\": [{\"class\": \"TextLengthFilter\", \"config\": {\"min_length\": 1},"
+        " \"stage_spec\": {\"num_setup_attempts_python\": 3, \"num_run_attempts_python\": 2,"
+        " \"ignore_failures\": true, \"reset_workers_on_failure\": true}},"
+        " {\"class\": \"TextLengthFilter\", \"config\": {\"min_length\": 1}}]}").stages;
+    const std::vector<curator::StagePlan> plans = curator::plan_stages(specs, 1);
+    check(plans.size() == 2, "both stages must be planned");
+    check(curator::stage_num_setup_attempts(plans[0], defaults) == 3 &&
+              curator::stage_num_run_attempts(plans[0], defaults) == 2 &&
+              curator::stage_ignore_failures(plans[0], defaults) &&
+              curator::stage_reset_workers_on_failure(plans[0], defaults),
+          "stage_spec must set the per-stage retry and restart knobs");
+    check(curator::stage_num_setup_attempts(plans[1], defaults) == 1 &&
+              !curator::stage_reset_workers_on_failure(plans[1], defaults),
+          "a stage without stage_spec must keep the defaults");
+    check(throws_invalid_argument([] {
+              curator::parse_pipeline_description(
+                  "{\"stages\": [{\"class\": \"TextLengthFilter\", \"stage_spec\": []}]}");
+          }),
+          "stage_spec must be an object");
+}
+
 }  // namespace
 
 int main() {
@@ -318,6 +345,7 @@ int main() {
         check_exact_dedup();
         check_stage_runtime_env();
         check_pipeline_options();
+        check_pipeline_stage_spec();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

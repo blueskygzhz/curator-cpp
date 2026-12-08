@@ -126,7 +126,7 @@ PipelineDescription parse_pipeline_description(const std::string& json) {
     PipelineDescription description;
     for (const std::string& fragment : body.stages) {
         stage_detail::StageConfig stage("pipeline stage", fragment);
-        stage.reject_unknown({"name", "class", "config"});
+        stage.reject_unknown({"name", "class", "config", "stage_spec"});
         StageSpec spec;
         spec.class_name = stage.text("class");
         if (spec.class_name.empty()) {
@@ -140,6 +140,13 @@ PipelineDescription parse_pipeline_description(const std::string& json) {
             throw std::invalid_argument("pipeline stage 'config' must be an object");
         } else {
             spec.config_json = config;
+        }
+        const std::string stage_spec = stage.raw("stage_spec");
+        if (!stage_spec.empty()) {
+            if (!detail::fragment_is_object(stage_spec)) {
+                throw std::invalid_argument("pipeline stage 'stage_spec' must be an object");
+            }
+            spec.stage_spec_json = stage_spec;
         }
         description.stages.push_back(spec);
     }
@@ -174,7 +181,10 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
         // a stage may not set num_workers inside its own stage spec, the per-node value from the
         // stage method and the legacy spec key are mutually exclusive, and num_workers() conflicts
         // with either per-node source.
-        const std::string stage_spec_json = stage->xenna_stage_spec();
+        // An explicit "stage_spec" in the pipeline JSON replaces the stage's xenna_stage_spec(); that
+        // is the only way a JSON-described pipeline can set the per-stage knobs.
+        const std::string stage_spec_json =
+            spec.stage_spec_json.empty() ? stage->xenna_stage_spec() : spec.stage_spec_json;
         const JsonMap stage_spec = decode_json_object(stage_spec_json.empty() ? "{}" : stage_spec_json);
         const XennaStageSizing sizing =
             validate_xenna_stage_sizing(spec.name, stage_spec, stage->has_num_workers(),

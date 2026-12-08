@@ -27,6 +27,9 @@ struct StageSpec {
     std::string name;
     std::string class_name;
     std::string config_json;
+    // Optional per-stage stage spec object ("stage_spec" in the pipeline JSON), with the same keys
+    // as the stage's xenna_stage_spec(). Empty means the stage's own xenna_stage_spec() applies.
+    std::string stage_spec_json;
 };
 
 // Result-side options, mirrors the CLI's --output-field / --force-ascii.
