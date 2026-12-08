@@ -105,6 +105,23 @@ void RayExecutor::init(const std::string& code_search_path) {
     ray::RayConfig config;
     config.code_search_path = {code_search_path};
 
+    // Two requirements verified against a live 2.60 cluster (both silent failures
+    // otherwise):
+    //  * Token auth needs RAY_AUTH_MODE to select the loader; RAY_AUTH_TOKEN alone
+    //    is ignored when the mode is "disabled" (the default), which surfaces as
+    //    InvalidAuthToken. Checked here so the failure names the cause.
+    //  * config.address must be the address the *nodes* registered with (the
+    //    --node-ip-address in the raylet command line), not 127.0.0.1: the driver
+    //    looks up its node by that address and otherwise retries forever with
+    //    "Some processes that the driver needs to connect to have not registered
+    //    with GCS".
+    if ((std::getenv("RAY_AUTH_TOKEN") != nullptr ||
+         std::getenv("RAY_AUTH_TOKEN_PATH") != nullptr) &&
+        std::getenv("RAY_AUTH_MODE") == nullptr) {
+        std::cerr << "curator-ray-api: RAY_AUTH_TOKEN is set but RAY_AUTH_MODE is not; "
+                     "libray_api only loads the token when RAY_AUTH_MODE=token\n";
+    }
+
     // libray_api's config.address takes a literal host:port GCS address —
     // "auto" (the RAY_ADDRESS default) is not supported by that layer.
     std::string address = options_.address;

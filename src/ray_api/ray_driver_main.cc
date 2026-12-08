@@ -7,21 +7,22 @@
 // the executor backend (curator::RayExecutor, include/curator/backends/ray.h),
 // and the remote task implementation in libcurator-ray-worker.so (loaded by Ray
 // workers via code_search_path).
-//
-// Cluster mode:
+// Cluster mode (verified end to end against ray 2.60.1):
 //
 //   ray start --head --port 6379
-//   ./build2/curator-ray-api --ray-address 127.0.0.1:6379 \
+//   # the token loader is selected by RAY_AUTH_MODE; RAY_AUTH_TOKEN alone is
+//   # ignored while the mode is "disabled", which shows up as InvalidAuthToken
+//   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN=$(ray get-auth-token)
+//   # the address must be the one the nodes registered with (the raylet's
+//   # --node-ip-address), not 127.0.0.1
+//   ./build-rayapi/curator-ray-api --ray-address 21.6.70.125:6379 \
 //       --input-dir /data/in --output-dir /data/out \
 //       --files-per-partition 8 --curator-cpp ./build2/curator-cpp \
 //       --executor-config ray.json \
 //       -- score-filter --filter word-count --min 5 --max 200 --score-field wc
 //
-// Known runtime issue: ray 2.60's prebuilt libray_api.so does not wire the
-// cluster auth token into the driver's GCS handshake and its cluster-mode
-// ProcessHelper::RayStart does not find a node to connect to; local mode (no
-// --ray-address) works end to end. The code below is complete against the
-// public C++ API.
+// Without --ray-address the driver runs libray_api in local mode (it starts its
+// own single-node cluster), which needs no token and no node address.
 
 #include "curator/backends/partition.h"
 #include "curator/backends/ray.h"
