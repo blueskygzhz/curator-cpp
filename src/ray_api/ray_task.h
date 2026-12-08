@@ -7,14 +7,16 @@
 // Ray workers load from libcurator-ray-worker.so (via code_search_path).
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // Runs one partition: a single curator-cpp invocation over all the partition's
 // files (one batch, matching upstream FilePartitioningStage semantics), writing
-// the JSONL result to output_file. Returns "OK <rows_in> <rows_out>" or
-// "ERR <exit_code> <stderr tail>".
+// the JSONL result to output_file. env pairs are set in the child process before
+// exec (merged over the worker's environment). Returns "OK <rows_in> <rows_out>"
+// or "ERR <exit_code> <stderr tail>".
 std::string ProcessPartition(std::vector<std::string> files, std::string output_file,
                              std::string cpp_path, std::vector<std::string> pipeline_args,
-                             bool verbose);
+                             std::vector<std::pair<std::string, std::string>> env, bool verbose);
 
 #endif

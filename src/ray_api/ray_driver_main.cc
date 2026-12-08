@@ -7,9 +7,10 @@
 // function from libcurator-ray-worker.so via code_search_path):
 //
 //   ray start --head --port 6379
-//   RAY_ADDRESS=auto ./build2/curator-ray-api \
+//   ./build2/curator-ray-api --ray-address 127.0.0.1:6379 \
 //       --input-dir /data/in --output-dir /data/out \
 //       --files-per-partition 8 --curator-cpp ./build2/curator-cpp \
+//       --executor-config ray.json \
 //       -- score-filter --filter word-count --min 5 --max 200 --score-field wc
 //
 // Known runtime issue: ray 2.60's prebuilt libray_api.so crashes inside
@@ -19,6 +20,10 @@
 
 #include "ray_task.h"
 
+#include "curator/backends/utils.h"
+#include "curator/stages/detail/fragments.h"
+#include "curator/stages/text/io/jsonl.h"
+
 #include <ray/api.h>
 
 #include <dirent.h>
@@ -27,7 +32,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -149,6 +156,7 @@ std::string directory_of(const std::string& path) {
 
 int main(int argc, char** argv) {
     std::string input_dir, output_dir, cpp_path, files_per_partition, blocksize;
+    std::string ray_address, executor_config, existing_config, env_vars;
     bool verbose = false;
     std::vector<std::string> pipeline;
     try {
@@ -165,6 +173,10 @@ int main(int argc, char** argv) {
             else if (arg == "--curator-cpp") cpp_path = value("--curator-cpp");
             else if (arg == "--files-per-partition") files_per_partition = value("--files-per-partition");
             else if (arg == "--blocksize") blocksize = value("--blocksize");
+            else if (arg == "--ray-address") ray_address = value("--ray-address");
+            else if (arg == "--executor-config") executor_config = value("--executor-config");
+            else if (arg == "--existing-executor-config") existing_config = value("--existing-executor-config");
+            else if (arg == "--env-vars") env_vars = value("--env-vars");
             else if (arg == "--verbose") verbose = true;
             else if (arg == "--") {
                 while (++i < argc) {
@@ -178,7 +190,9 @@ int main(int argc, char** argv) {
         if (input_dir.empty() || output_dir.empty() || cpp_path.empty()) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR "
-                "--curator-cpp PATH [--files-per-partition N | --blocksize S] [--verbose] "
+                "--curator-cpp PATH [--files-per-partition N | --blocksize S] "
+                "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
+                "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose] "
                 "-- <pipeline args>");
         }
         if (!files_per_partition.empty() && !blocksize.empty()) {
@@ -189,6 +203,65 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("provide the curator-cpp pipeline command after --");
         }
         cpp_path = absolute_path(cpp_path);
+
+        // Executor configs are processed here, in C++, against the ported
+        // backends/utils.py logic: deep-merge, env override warning, sizing
+        // validation. The merged env_vars are passed to each task and applied
+        // by the worker in the child process before exec.
+        std::vector<std::pair<std::string, std::string>> env;
+        {
+            const auto read_config = [](const std::string& path) {
+                std::ifstream in(path.c_str());
+                if (!in) {
+                    throw std::invalid_argument("cannot read config file: " + path);
+                }
+                std::ostringstream buffer;
+                buffer << in.rdbuf();
+                return buffer.str();
+            };
+            curator::JsonMap base_config, override_config;
+            const curator::JsonMap* base_ptr = nullptr;
+            const curator::JsonMap* override_ptr = nullptr;
+            if (!existing_config.empty()) {
+                base_config = curator::decode_json_object(read_config(existing_config));
+                base_ptr = &base_config;
+            }
+            if (!executor_config.empty()) {
+                override_config = curator::decode_json_object(read_config(executor_config));
+                override_ptr = &override_config;
+            }
+            const curator::JsonMap merged =
+                curator::merge_executor_configs(base_ptr, override_ptr);
+
+            curator::warn_on_env_var_override(base_ptr, &merged);
+            const auto nwpn = merged.find("num_workers_per_node");
+            if (nwpn != merged.end() && nwpn->second != "null") {
+                if (!curator::detail::fragment_is_number(nwpn->second)) {
+                    throw std::invalid_argument(
+                        "num_workers_per_node for stage curator-ray-api must be a positive number.");
+                }
+                curator::validate_num_workers_per_node(
+                    true, curator::detail::fragment_to_double(nwpn->second), "curator-ray-api");
+            }
+
+            const auto env_it = merged.find("runtime_env");
+            if (env_it != merged.end() && curator::detail::fragment_is_object(env_it->second)) {
+                const curator::JsonMap runtime_env = curator::decode_json_object(env_it->second);
+                const auto vars_it = runtime_env.find("env_vars");
+                if (vars_it != runtime_env.end() &&
+                    curator::detail::fragment_is_object(vars_it->second)) {
+                    for (const auto& var : curator::decode_json_object(vars_it->second)) {
+                        env.emplace_back(var.first, curator::decode_json_string(var.second));
+                    }
+                }
+            }
+        }
+        if (!env_vars.empty()) {
+            // --env-vars JSON object, merged last (wins over config env_vars).
+            for (const auto& var : curator::decode_json_object(env_vars)) {
+                env.emplace_back(var.first, curator::decode_json_string(var.second));
+            }
+        }
 
         const auto files = list_files(input_dir, ".jsonl");
         if (files.empty()) {
@@ -214,7 +287,30 @@ int main(int argc, char** argv) {
         }
         ray::RayConfig config;
         config.code_search_path = {search_path};
-        ray::Init(config, argc, argv);
+        // libray_api's config.address takes a literal host:port GCS address —
+        // "auto" (the RAY_ADDRESS default) is not supported by that layer.
+        if (ray_address.empty()) {
+            const char* from_env = std::getenv("RAY_ADDRESS");
+            if (from_env != nullptr) {
+                ray_address = from_env;
+            }
+        }
+        if (!ray_address.empty()) {
+            const std::string prefix = "ray://";
+            if (ray_address.compare(0, prefix.size(), prefix) == 0) {
+                ray_address = ray_address.substr(prefix.size());
+            }
+            if (ray_address == "auto") {
+                throw std::invalid_argument(
+                    "RAY_ADDRESS=auto is not supported by libray_api; "
+                    "pass --ray-address HOST:PORT");
+            }
+            config.address = ray_address;
+        }
+        // Only the program name is forwarded: libray_api's absl flags would
+        // reject this driver's own options (--input-dir, ...).
+        const char* ray_argv[] = {argv[0], nullptr};
+        ray::Init(config, 1, const_cast<char**>(ray_argv));
 
         std::vector<ray::ObjectRef<std::string>> futures;
         for (std::size_t index = 0; index < partitions.size(); ++index) {
@@ -222,7 +318,7 @@ int main(int argc, char** argv) {
             std::snprintf(name, sizeof name, "part-%05zu.jsonl", index);
             futures.push_back(ray::Task(ProcessPartition)
                                   .Remote(partitions[index], output_dir + "/" + name, cpp_path,
-                                          pipeline, verbose));
+                                          pipeline, env, verbose));
         }
         const auto results = ray::Get(futures);
         ray::Shutdown();

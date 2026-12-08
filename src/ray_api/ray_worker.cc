@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -52,7 +53,7 @@ std::string file_tail(const std::string& path, std::size_t max_bytes) {
 
 std::string ProcessPartition(std::vector<std::string> files, std::string output_file,
                              std::string cpp_path, std::vector<std::string> pipeline_args,
-                             bool verbose) {
+                             std::vector<std::pair<std::string, std::string>> env, bool verbose) {
     // Ensure the output directory exists.
     const std::string out_dir = output_file.substr(0, output_file.find_last_of('/'));
     if (!out_dir.empty()) {
@@ -92,6 +93,11 @@ std::string ProcessPartition(std::vector<std::string> files, std::string output_
 
     const pid_t pid = fork();
     if (pid == 0) {
+        // Executor-config env_vars are applied in the child before exec so they
+        // cannot leak into the Ray worker process itself.
+        for (const auto& var : env) {
+            setenv(var.first.c_str(), var.second.c_str(), 1);
+        }
         dup2(out_fd, STDOUT_FILENO);
         dup2(err_fd, STDERR_FILENO);
         close(out_fd);
