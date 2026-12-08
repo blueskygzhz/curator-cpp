@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "curator/tasks/document.h"
+
 namespace curator {
 
 // Port of stages/resources.py Resources.
@@ -85,6 +87,30 @@ public:
     // Port of ProcessingStage.with_ for the portable keys (name, cpus, gpus, gpu_memory_gb,
     // batch_size); unknown keys raise like the upstream TypeError.
     virtual std::shared_ptr<ProcessingStage> with_(const std::map<std::string, std::string>& kwargs);
+
+    // ---- Execution surface (stages/base.py process_data / setup / runtime_env) ----
+    // The executors call process_data once per batch. The default raises: a stage that only
+    // carries metadata (planning-only stages and the test fixtures) must not be run.
+    virtual DocumentBatch process_data(DocumentBatch batch);
+
+    // setup_on_node / setup: per-node and per-worker one-time hooks. The defaults do nothing,
+    // matching ProcessingStage's no-op implementations upstream.
+    virtual void setup_on_node(const std::string& node_id);
+    virtual void setup(const std::string& worker_id);
+
+    // runtime_env as a raw Ray-format JSON object fragment (empty when unset, matching the
+    // upstream None). Executors forward it to the actor/worker.
+    virtual std::string runtime_env() const { return ""; }
+
+    // Worker sizing. num_workers()/num_workers_per_node() mirror the upstream methods; the
+    // xenna_stage_spec()/ray_stage_spec() fragments are the raw config objects the executors
+    // read their per-stage knobs from.
+    virtual bool has_num_workers() const { return false; }
+    virtual long long num_workers() const { return 0; }
+    virtual bool has_num_workers_per_node() const { return false; }
+    virtual double num_workers_per_node() const { return 0.0; }
+    virtual std::string xenna_stage_spec() const { return "{}"; }
+    virtual std::string ray_stage_spec() const { return "{}"; }
 
     std::string repr() const { return class_name(); }
 

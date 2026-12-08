@@ -33,6 +33,18 @@ std::shared_ptr<ProcessingStage> ProcessingStage::with_(const std::map<std::stri
     return nullptr;  // name/resources validation only in this port; subclasses apply overrides
 }
 
+DocumentBatch ProcessingStage::process_data(DocumentBatch batch) {
+    // Upstream ProcessingStage.process_data is abstract; only planning-only stages (and the
+    // test fixtures that mirror them) reach this default.
+    (void)batch;
+    throw std::logic_error("stage " + name() +
+                           " (" + class_name() + ") does not implement process_data");
+}
+
+void ProcessingStage::setup_on_node(const std::string& node_id) { (void)node_id; }
+
+void ProcessingStage::setup(const std::string& worker_id) { (void)worker_id; }
+
 std::vector<std::shared_ptr<ProcessingStage>> CompositeStage::decompose_and_apply_with() {
     std::vector<std::shared_ptr<ProcessingStage>> stages = decompose();
     for (const WithOperation& operation : with_operations_) {

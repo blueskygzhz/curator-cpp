@@ -25,6 +25,8 @@ add_library(curator STATIC
     src/metrics/constants.cc
     src/pipeline/pipeline.cc
     src/stages/base.cc
+    src/stages/builtin_stages.cc
+    src/stages/registry.cc
     src/python_semantics.cc
     src/stages/deduplication/exact_dedup.cc
     src/stages/interleaved/filter/image_to_text_ratio.cc
@@ -37,6 +39,7 @@ add_library(curator STATIC
     src/stages/text/models/utils.cc
     src/stages/text/filters/code.cc
     src/stages/text/filters/detail.cc
+    src/stages/text/filters/factory.cc
     src/stages/text/filters/heuristic.cc
     src/stages/text/filters/histogram.cc
     src/stages/text/filters/per_extension.cc
@@ -119,6 +122,9 @@ if(BUILD_TESTING)
     add_executable(curator-partition-tests tests/partition_test.cc)
     target_link_libraries(curator-partition-tests PRIVATE curator::curator)
     add_test(NAME curator.partition COMMAND curator-partition-tests)
+    add_executable(curator-stage-registry-tests tests/stage_registry_test.cc)
+    target_link_libraries(curator-stage-registry-tests PRIVATE curator::curator)
+    add_test(NAME curator.stage_registry COMMAND curator-stage-registry-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
