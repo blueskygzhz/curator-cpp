@@ -39,11 +39,13 @@ add_library(curator-ray-worker SHARED ray_worker.cc)
 add_executable(curator-ray-api ray_driver_main.cc)
 
 # The backends integration: driver-side executor-config merge / env-override
-# warning / sizing validation run against the ported C++ backends logic.
+# warning / sizing validation run against the ported C++ backends logic, and the
+# Ray orchestration itself lives in the executor backend (src/backends/ray.cc).
 if(TARGET curator)
     # Top-level build: reuse the C++11 library as-is (old ABI matches).
     target_link_libraries(curator-ray-api PRIVATE curator)
     target_link_libraries(curator-ray-worker PRIVATE curator)
+    target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc")
 else()
     # Standalone: compile the backends sources next to the driver.
     get_filename_component(CURATOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -54,6 +56,7 @@ else()
             "${CURATOR_ROOT}/src/python_semantics.cc")
         target_include_directories(${target} PRIVATE "${CURATOR_ROOT}/include")
     endforeach()
+    target_sources(curator-ray-api PRIVATE "${CURATOR_ROOT}/src/backends/ray.cc")
 endif()
 
 foreach(target curator-ray-worker curator-ray-api)

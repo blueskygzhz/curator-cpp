@@ -80,7 +80,9 @@ set_target_properties(curator-ray PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIR
 # Task-level driver on the Ray C++ API (libray_api), in src/ray_api. The prebuilt
 # libray_api headers require C++17 (std::string_view), so these targets need a
 # C++17-capable compiler while the library stays C++11; they are included in the
-# main build only when the active compiler supports it. Otherwise build them
+# main build only when the active compiler supports it. When built this way the
+# WHOLE tree must use the old std::string ABI (-D_GLIBCXX_USE_CXX11_ABI=0), the
+# same hard requirement libray_api imposes on any consumer. Otherwise build them
 # standalone:
 #   cmake -S src/ray_api -B build-rayapi -DCMAKE_CXX_COMPILER=g++-12 && cmake --build build-rayapi
 option(CURATOR_WITH_RAY_API "Build the libray_api-based curator-ray-api driver" ON)
