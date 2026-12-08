@@ -72,7 +72,6 @@ std::vector<std::pair<std::string, std::string>> merge_task_env(
     return env;
 }
 
-// Task-level resources for one actor, from the stage's Resources (the upstream Ray actor options).
 // Actor runtime env from the merged env pairs. Unset when there is nothing to inject: passing a
 // default-constructed RuntimeEnv still serialises an (invalid) runtime env spec, and Ray then fails
 // the actor with "its associated runtime env failed to be created".
@@ -199,6 +198,12 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     for (long long index = 0; index < plan.num_workers; ++index) {
         auto creator = ray::Actor(StageActor::FactoryCreate);
         creator.SetName(plan.name + "-" + std::to_string(index)).SetMaxRestarts(0);
+        // The stage's Resources are the actor options, like the upstream stage spec (cpus defaults
+        // to 1.0; GPU quantities only when the stage asks for a device).
+        creator.SetResource("CPU", plan.resources.cpus);
+        if (plan.resources.gpus > 0) {
+            creator.SetResource("GPU", plan.resources.gpus);
+        }
         if (has_runtime_env) {
             creator.SetRuntimeEnv(runtime_env);
         }
@@ -208,7 +213,6 @@ std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
     // Round-robin assignment keeps every actor busy while the output order stays a pure function of
     // the input order (batch i's actor is i % pool size).
     std::vector<std::string> outputs(stage_batches.size());
-    std::size_t next = 0;
     std::vector<ray::ObjectRef<std::string>> in_flight;
     std::vector<std::size_t> in_flight_index;
     const std::size_t window = std::max<std::size_t>(1, options_.max_in_flight_per_stage);
