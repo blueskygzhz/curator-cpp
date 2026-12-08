@@ -1,0 +1,80 @@
+#ifndef CURATOR_BACKENDS_PIPELINE_SPEC_H
+#define CURATOR_BACKENDS_PIPELINE_SPEC_H
+
+// Driver-side pipeline description for the Ray backend: the C++ counterpart of the list of
+// ProcessingStage objects the upstream executors receive. A pipeline is described as JSON —
+// one entry per stage, carrying the registry identity (class name + config object) that the
+// workers rebuild the stage from — so the same description drives local and distributed runs.
+//
+// Ray-free and C++11, like the rest of the pure backends helpers, so it is covered by the
+// ordinary test suite; backends/ray.cc uses the plans it produces.
+//
+// Accepted JSON: either the pipeline object
+//   {"stages": [{"name": "score", "class": "ScoreFilter", "config": {"preset": "english"}},
+//               {"class": "TextLengthFilter", "config": {"min_length": 100}}],
+//    "output": {"fields": ["id", "text"], "force_ascii": false}}
+// or a bare array of stage objects, or a single stage object (its keys are all stage keys).
+
+#include <string>
+#include <vector>
+
+#include "curator/stages/base.h"
+
+namespace curator {
+
+struct StageSpec {
+    std::string name;
+    std::string class_name;
+    std::string config_json;
+};
+
+// Result-side options, mirrors the CLI's --output-field / --force-ascii.
+struct PipelineOutput {
+    std::vector<std::string> fields;  // empty: every column, in first-seen order
+    bool force_ascii = false;
+};
+
+struct PipelineDescription {
+    std::vector<StageSpec> stages;
+    PipelineOutput output;
+};
+
+// Parses a pipeline description. Throws std::invalid_argument for malformed JSON, a stage without
+// a "class", no stages at all, or unknown top-level keys; the stage configs themselves are validated
+// by plan_stages (or, on a worker, by build_stage).
+PipelineDescription parse_pipeline_description(const std::string& json);
+
+// Reads and parses a pipeline description file. Throws std::invalid_argument when it cannot be read.
+PipelineDescription read_pipeline_description(const std::string& path);
+
+// One stage ready for execution: the spec plus everything the executor needs to size the actor
+// pool, without the stage object itself (the driver never runs the stage).
+struct StagePlan {
+    std::string name;
+    std::string class_name;
+    std::string config_json;
+    // Batches of this many records are handed to the stage (1 when it declares none).
+    long long batch_size = 1;
+    // Number of actors in this stage's pool: num_workers() when set, num_workers_per_node() times
+    // node_count when set, otherwise one. Never 0.
+    long long num_workers = 1;
+    Resources resources;
+};
+
+// Builds the stage from the registry to validate its config and read its sizing, then derives the
+// plan. node_count feeds num_workers_per_node (the C++ Ray API has no node list, so the cluster size
+// is a driver option). Throws std::invalid_argument for an unknown class, a bad config, or both
+// num_workers() and num_workers_per_node() being set (what upstream's executor rejects).
+std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long long node_count);
+
+// Splits JSONL text into consecutive chunks of at most batch_size records (blank lines are dropped).
+// Records travel as JSONL between the driver and the workers, so this is how a stage's batch_size
+// turns its input into the batches its actors process.
+std::vector<std::string> split_jsonl_batches(const std::string& jsonl, long long batch_size);
+
+// Record count of JSONL text (blank lines excluded).
+long long count_jsonl_records(const std::string& jsonl);
+
+}  // namespace curator
+
+#endif

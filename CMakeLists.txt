@@ -11,6 +11,7 @@ add_library(curator STATIC
     src/backends/internal/raft/ray_comms.cc
     src/backends/local.cc
     src/backends/partition.cc
+    src/backends/pipeline_spec.cc
     src/backends/ray_actor_pool/executor.cc
     src/backends/ray_actor_pool/utils.cc
     src/backends/ray_data/diagnostics.cc

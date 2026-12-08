@@ -1,25 +1,22 @@
-// RayExecutor: the libray_api-backed executor backend. Implements the Ray-side
-// orchestration of the curator-ray-api driver: executor-config merge/validation
-// (backends/utils.py logic), file partitioning (FilePartitioningStage semantics),
-// and task-level submission — one Ray task per partition, each running one
-// curator-cpp invocation in a forked child (see src/ray_api/ray_worker.cc).
+// RayExecutor: the libray_api-backed executor backend. Runs a pipeline as one Ray actor pool per
+// stage (the C++ counterpart of the upstream Xenna stage specs and their actor pools): every stage
+// gets num_workers() actors, each actor rebuilds the stage from its registry identity on first use
+// and processes the batches assigned to it, and the batches a stage produces feed the next stage.
 //
-// Only compiled into the curator-ray-api targets (C++17, see
-// include/curator/backends/ray.h for why).
+// Only compiled into the curator-ray-api targets (C++17; see src/ray_api/CMakeLists.txt).
 
 #include "curator/backends/ray.h"
 
 #include "curator/backends/utils.h"
 #include "curator/stages/detail/fragments.h"
-#include "curator/stages/text/io/jsonl.h"
 
 #include <ray/api.h>
 
-#include "../ray_api/ray_task.h"  // ProcessPartition: shared driver/worker declaration
+#include "ray_api/stage_actor.h"  // StageActor: shared driver/worker declaration
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -75,12 +72,40 @@ std::vector<std::pair<std::string, std::string>> merge_task_env(
     return env;
 }
 
+// Task-level resources for one actor, from the stage's Resources (the upstream Ray actor options).
+// Actor runtime env from the merged env pairs. Unset when there is nothing to inject: passing a
+// default-constructed RuntimeEnv still serialises an (invalid) runtime env spec, and Ray then fails
+// the actor with "its associated runtime env failed to be created".
+bool actor_runtime_env(const std::vector<std::pair<std::string, std::string>>& env,
+                       ray::RuntimeEnv* runtime_env) {
+    if (env.empty()) {
+        return false;
+    }
+    std::string json = "{";
+    for (std::size_t i = 0; i < env.size(); ++i) {
+        if (i != 0) {
+            json.push_back(',');
+        }
+        json += encode_json_string(env[i].first) + ":" + encode_json_string(env[i].second);
+    }
+    json.push_back('}');
+    runtime_env->SetJsonStr("env_vars", json);
+    return true;
+}
+
+bool has_prefix(const std::string& text, const std::string& prefix) {
+    return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
 }  // namespace
 
 RayExecutor::RayExecutor(const RayExecutorOptions& options)
     : options_(options), initialized_(false) {
-    // Executor configs are processed here, in C++, against the ported
-    // backends/utils.py logic (the same authority the other backends use).
+    if (options_.node_count < 1) {
+        throw std::invalid_argument("node_count must be at least 1");
+    }
+    // Executor configs are processed here, in C++, against the ported backends/utils.py logic
+    // (the same authority the other backends use).
     JsonMap base_config, override_config;
     const JsonMap* base_ptr = nullptr;
     const JsonMap* override_ptr = nullptr;
@@ -105,16 +130,14 @@ void RayExecutor::init(const std::string& code_search_path) {
     ray::RayConfig config;
     config.code_search_path = {code_search_path};
 
-    // Two requirements verified against a live 2.60 cluster (both silent failures
-    // otherwise):
-    //  * Token auth needs RAY_AUTH_MODE to select the loader; RAY_AUTH_TOKEN alone
-    //    is ignored when the mode is "disabled" (the default), which surfaces as
-    //    InvalidAuthToken. Checked here so the failure names the cause.
-    //  * config.address must be the address the *nodes* registered with (the
-    //    --node-ip-address in the raylet command line), not 127.0.0.1: the driver
-    //    looks up its node by that address and otherwise retries forever with
-    //    "Some processes that the driver needs to connect to have not registered
-    //    with GCS".
+    // Two requirements verified against a live 2.60 cluster (both silent failures otherwise):
+    //  * Token auth needs RAY_AUTH_MODE to select the loader; RAY_AUTH_TOKEN alone is ignored when
+    //    the mode is "disabled" (the default), which surfaces as InvalidAuthToken. Checked here so
+    //    the failure names the cause.
+    //  * config.address must be the address the *nodes* registered with (the --node-ip-address in
+    //    the raylet command line), not 127.0.0.1: the driver looks up its node by that address and
+    //    otherwise retries forever with "Some processes that the driver needs to connect to have
+    //    not registered with GCS".
     if ((std::getenv("RAY_AUTH_TOKEN") != nullptr ||
          std::getenv("RAY_AUTH_TOKEN_PATH") != nullptr) &&
         std::getenv("RAY_AUTH_MODE") == nullptr) {
@@ -144,48 +167,136 @@ void RayExecutor::init(const std::string& code_search_path) {
         config.address = address;
     }
 
-    // Only the program name is forwarded: libray_api's absl flags would reject
-    // the embedding driver's own command-line options.
+    // Only the program name is forwarded: libray_api's absl flags would reject the embedding
+    // driver's own command-line options.
     const char* ray_argv[] = {"curator-ray-api", nullptr};
     ray::Init(config, 1, const_cast<char**>(ray_argv));
     initialized_ = true;
 }
 
-int RayExecutor::run_partitions(const std::vector<std::vector<std::string>>& partitions,
-                                const std::string& output_dir, const std::string& cpp_path,
-                                const std::vector<std::string>& pipeline) const {
-    std::vector<ray::ObjectRef<std::string>> futures;
-    for (std::size_t index = 0; index < partitions.size(); ++index) {
-        char name[64];
-        std::snprintf(name, sizeof name, "part-%05zu.jsonl", index);
-        futures.push_back(ray::Task(ProcessPartition)
-                              .Remote(partitions[index], output_dir + "/" + name, cpp_path,
-                                      pipeline, env_, options_.verbose));
+std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
+                                                const std::vector<std::string>& batches,
+                                                StageRunStats* stats) {
+    stats->name = plan.name;
+    stats->num_workers = plan.num_workers;
+    stats->batches_in = static_cast<long long>(batches.size());
+    for (const auto& batch : batches) {
+        stats->records_in += count_jsonl_records(batch);
     }
-    const auto results = ray::Get(futures);
 
-    int failures = 0;
-    for (std::size_t index = 0; index < results.size(); ++index) {
-        if (!results[index]) {
-            std::cerr << "FAILED " << index << ": task returned no value\n";
-            ++failures;
-            continue;
+    std::vector<std::string> stage_batches;
+    for (const auto& batch : batches) {
+        std::vector<std::string> split = split_jsonl_batches(batch, plan.batch_size);
+        stage_batches.insert(stage_batches.end(), std::make_move_iterator(split.begin()),
+                             std::make_move_iterator(split.end()));
+    }
+
+    // One actor pool: num_workers actors, each rebuilding the stage from name + config.
+    std::vector<ray::ActorHandle<StageActor>> actors;
+    actors.reserve(static_cast<std::size_t>(plan.num_workers));
+    ray::RuntimeEnv runtime_env;
+    const bool has_runtime_env = actor_runtime_env(env_, &runtime_env);
+    for (long long index = 0; index < plan.num_workers; ++index) {
+        auto creator = ray::Actor(StageActor::FactoryCreate);
+        creator.SetName(plan.name + "-" + std::to_string(index)).SetMaxRestarts(0);
+        if (has_runtime_env) {
+            creator.SetRuntimeEnv(runtime_env);
         }
-        const std::string& result = *results[index];
-        if (result.compare(0, 3, "OK ") == 0 || result == "OK") {
-            if (options_.verbose) {
-                std::cerr << "curator-ray-api: partition " << index << " " << result << "\n";
+        actors.push_back(creator.Remote(plan.class_name, plan.config_json));
+    }
+
+    // Round-robin assignment keeps every actor busy while the output order stays a pure function of
+    // the input order (batch i's actor is i % pool size).
+    std::vector<std::string> outputs(stage_batches.size());
+    std::size_t next = 0;
+    std::vector<ray::ObjectRef<std::string>> in_flight;
+    std::vector<std::size_t> in_flight_index;
+    const std::size_t window = std::max<std::size_t>(1, options_.max_in_flight_per_stage);
+    long long failures = 0;
+
+    const auto drain_front = [&](bool blocking) {
+        while (!in_flight.empty() && (blocking || in_flight.size() >= window)) {
+            const std::size_t index = in_flight_index.front();
+            std::string result;
+            try {
+                std::shared_ptr<std::string> value = in_flight.front().Get();
+                if (value) {
+                    result = *value;
+                }
+            } catch (const std::exception& error) {
+                result = std::string("ERR\n") + error.what();
             }
-            continue;
+            in_flight.erase(in_flight.begin());
+            in_flight_index.erase(in_flight_index.begin());
+            if (has_prefix(result, "OK\n")) {
+                outputs[index] = result.substr(3);
+            } else if (has_prefix(result, "ERR\n")) {
+                ++failures;
+                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
+                          << " failed: " << result.substr(4) << "\n";
+            } else {
+                ++failures;
+                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
+                          << " returned an unexpected result (" << result.size()
+                          << " bytes): " << result.substr(0, 200) << "\n";
+            }
         }
-        std::cerr << "FAILED partition " << index << ": " << result << "\n";
-        ++failures;
+    };
+
+    for (std::size_t index = 0; index < stage_batches.size(); ++index) {
+        drain_front(false);
+        auto& actor = actors[index % actors.size()];
+        in_flight.push_back(actor.Task(&StageActor::ProcessBatch).Remote(std::move(stage_batches[index])));
+        in_flight_index.push_back(index);
     }
+    while (!in_flight.empty()) {
+        drain_front(true);
+    }
+
+    for (auto& actor : actors) {
+        actor.Kill();
+    }
+
     if (failures != 0) {
-        std::cerr << "curator-ray-api: " << failures << "/" << partitions.size()
-                  << " partitions failed\n";
+        throw std::runtime_error(plan.name + ": " + std::to_string(failures) + "/" +
+                                 std::to_string(outputs.size()) + " batches failed");
     }
-    return failures;
+
+    stage_batches.clear();
+    stats->batches_out = static_cast<long long>(outputs.size());
+    for (const auto& output : outputs) {
+        stats->records_out += count_jsonl_records(output);
+    }
+    return outputs;
+}
+
+std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>& plans,
+                                                   const std::vector<std::string>& batches,
+                                                   std::vector<StageRunStats>* stats) {
+    if (plans.empty()) {
+        throw std::invalid_argument("pipeline has no stages");
+    }
+    if (!initialized_) {
+        throw std::logic_error("RayExecutor::run_pipeline called before init()");
+    }
+    std::vector<StageRunStats> collected;
+    collected.reserve(plans.size());
+    std::vector<std::string> current = batches;
+    for (std::size_t index = 0; index < plans.size(); ++index) {
+        collected.push_back(StageRunStats());
+        current = run_stage(plans[index], current, &collected.back());
+        if (options_.verbose) {
+            const StageRunStats& done = collected.back();
+            std::cerr << "curator-ray-api: stage " << index << " " << done.name << " ("
+                      << done.num_workers << " workers) " << done.batches_in << " -> "
+                      << done.batches_out << " batches, " << done.records_in << " -> "
+                      << done.records_out << " records\n";
+        }
+    }
+    if (stats != nullptr) {
+        *stats = std::move(collected);
+    }
+    return current;
 }
 
 }  // namespace curator

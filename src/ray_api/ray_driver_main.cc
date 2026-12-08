@@ -1,12 +1,12 @@
-// curator-ray-api: C++ driver that submits curator-cpp partitions to Ray through
-// the Ray C++ API (libray_api). One Ray task per file partition; each task runs a
-// single curator-cpp invocation over the partition's files, so one partition ==
-// one batch, matching upstream FilePartitioningStage / JsonlReaderStage batching.
+// curator-ray-api: C++ driver that runs a curator pipeline on Ray through the Ray C++ API
+// (libray_api). The pipeline is described as JSON (class name + config per stage); every stage runs
+// as its own actor pool, and the batches one stage produces feed the next, like the upstream
+// Xenna/Ray execution path.
 //
-// This file is only the command-line front end: the Ray orchestration lives in
-// the executor backend (curator::RayExecutor, include/curator/backends/ray.h),
-// and the remote task implementation in libcurator-ray-worker.so (loaded by Ray
-// workers via code_search_path).
+// This file is only the command-line front end: the Ray orchestration lives in the executor backend
+// (curator::RayExecutor, include/curator/backends/ray.h), and the stage actor implementation in
+// libcurator-ray-worker.so (loaded by Ray workers via code_search_path).
+//
 // Cluster mode (verified end to end against ray 2.60.1):
 //
 //   ray start --head --port 6379
@@ -16,16 +16,16 @@
 //   # the address must be the one the nodes registered with (the raylet's
 //   # --node-ip-address), not 127.0.0.1
 //   ./build-rayapi/curator-ray-api --ray-address 21.6.70.125:6379 \
-//       --input-dir /data/in --output-dir /data/out \
-//       --files-per-partition 8 --curator-cpp ./build2/curator-cpp \
-//       --executor-config ray.json \
-//       -- score-filter --filter word-count --min 5 --max 200 --score-field wc
+//       --input-dir /data/in --output-dir /data/out --pipeline pipeline.json \
+//       --files-per-partition 8 --executor-config ray.json --verbose
 //
-// Without --ray-address the driver runs libray_api in local mode (it starts its
-// own single-node cluster), which needs no token and no node address.
+// Without --ray-address the driver runs libray_api in local mode (it starts its own single-node
+// cluster), which needs no token and no node address.
 
 #include "curator/backends/partition.h"
+#include "curator/backends/pipeline_spec.h"
 #include "curator/backends/ray.h"
+#include "curator/stages/text/io/jsonl.h"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -33,7 +33,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -71,12 +73,36 @@ std::vector<std::string> list_files(const std::string& root, const std::string& 
     return found;
 }
 
-std::string absolute_path(const std::string& path) {
-    char resolved[4096];
-    if (realpath(path.c_str(), resolved) == nullptr) {
-        return path;
+std::string read_text_file(const std::string& path) {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) {
+        throw std::invalid_argument("cannot read input file: " + path);
     }
-    return resolved;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+
+std::string join(const std::vector<std::string>& items, const char* separator) {
+    std::string joined;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) {
+            joined += separator;
+        }
+        joined += items[i];
+    }
+    return joined;
+}
+
+void ensure_directory(const std::string& path) {
+    std::string partial;
+    for (const char c : path) {
+        partial.push_back(c);
+        if (c == '/' && partial.size() > 1) {
+            mkdir(partial.c_str(), 0755);
+        }
+    }
+    mkdir(path.c_str(), 0755);
 }
 
 std::string directory_of(const std::string& path) {
@@ -88,8 +114,7 @@ std::string directory_of(const std::string& path) {
 
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
-    std::string input_dir, output_dir, cpp_path, files_per_partition, blocksize;
-    std::vector<std::string> pipeline;
+    std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -101,40 +126,42 @@ int main(int argc, char** argv) {
             };
             if (arg == "--input-dir") input_dir = value("--input-dir");
             else if (arg == "--output-dir") output_dir = value("--output-dir");
-            else if (arg == "--curator-cpp") cpp_path = value("--curator-cpp");
+            else if (arg == "--pipeline") pipeline_path = value("--pipeline");
             else if (arg == "--files-per-partition") files_per_partition = value("--files-per-partition");
             else if (arg == "--blocksize") blocksize = value("--blocksize");
+            else if (arg == "--num-nodes") node_count = value("--num-nodes");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
                 options.existing_executor_config = value("--existing-executor-config");
             else if (arg == "--env-vars") options.env_vars = value("--env-vars");
             else if (arg == "--verbose") options.verbose = true;
-            else if (arg == "--") {
-                while (++i < argc) {
-                    pipeline.emplace_back(argv[i]);
-                }
-                break;
-            } else {
+            else {
                 throw std::invalid_argument("unknown option: " + arg);
             }
         }
-        if (input_dir.empty() || output_dir.empty() || cpp_path.empty()) {
+        if (input_dir.empty() || output_dir.empty() || pipeline_path.empty()) {
             throw std::invalid_argument(
-                "usage: curator-ray-api --input-dir DIR --output-dir DIR "
-                "--curator-cpp PATH [--files-per-partition N | --blocksize S] "
+                "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
+                "[--files-per-partition N | --blocksize S] [--num-nodes N] "
                 "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
-                "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose] "
-                "-- <pipeline args>");
+                "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
         if (!files_per_partition.empty() && !blocksize.empty()) {
             throw std::invalid_argument("Both 'files_per_partition' and 'blocksize' were "
                                         "specified, but only one is allowed");
         }
-        if (pipeline.empty()) {
-            throw std::invalid_argument("provide the curator-cpp pipeline command after --");
+        if (!node_count.empty()) {
+            options.node_count = std::atoll(node_count.c_str());
+            if (options.node_count < 1) {
+                throw std::invalid_argument("--num-nodes must be at least 1");
+            }
         }
-        cpp_path = absolute_path(cpp_path);
+
+        const curator::PipelineDescription description =
+            curator::read_pipeline_description(pipeline_path);
+        const std::vector<curator::StagePlan> plans =
+            curator::plan_stages(description.stages, options.node_count);
 
         const auto files = list_files(input_dir, ".jsonl");
         if (files.empty()) {
@@ -150,11 +177,31 @@ int main(int argc, char** argv) {
         } else {
             partitions = curator::partition_files_by_count(files, 1);
         }
-        std::cerr << "curator-ray-api: " << files.size() << " files in " << partitions.size()
-                  << " partitions\n";
 
-        // The workers load ProcessPartition from libcurator-ray-worker.so, which
-        // lives next to this driver binary.
+        // One batch per partition, matching FilePartitioningStage / JsonlReaderStage batching: a
+        // batch is the concatenation of its partition's files, in path order.
+        std::vector<std::string> batches;
+        batches.reserve(partitions.size());
+        for (const auto& partition : partitions) {
+            std::string batch;
+            for (const auto& file : partition) {
+                batch += read_text_file(file);
+            }
+            batches.push_back(std::move(batch));
+        }
+
+        std::cerr << "curator-ray-api: " << files.size() << " files in " << partitions.size()
+                  << " batches, " << plans.size() << " stages\n";
+        if (options.verbose) {
+            for (std::size_t index = 0; index < plans.size(); ++index) {
+                std::cerr << "curator-ray-api: stage " << index << " " << plans[index].name << " ("
+                          << plans[index].class_name << ") " << plans[index].num_workers
+                          << " workers, batch_size " << plans[index].batch_size << "\n";
+            }
+        }
+
+        // The workers load StageActor from libcurator-ray-worker.so, which lives next to this
+        // driver binary.
         char self[4096];
         std::string search_path = ".";
         if (readlink("/proc/self/exe", self, sizeof self) > 0) {
@@ -163,13 +210,55 @@ int main(int argc, char** argv) {
         curator::RayExecutor executor(options);
         executor.init(search_path);
 
-        const int failures =
-            executor.run_partitions(partitions, output_dir, cpp_path, pipeline);
-        if (failures != 0) {
-            return 1;
+        std::vector<curator::StageRunStats> stats;
+        const std::vector<std::string> outputs =
+            executor.run_pipeline(plans, batches, &stats);
+        batches.clear();
+
+        // The final stage's batches, concatenated in order. The output column list is the union of
+        // the batches' columns in first-seen order, which is what the CLI's whole-input read sees;
+        // it is written with one fixed column list so every line shares one schema.
+        curator::DocumentBatch merged;
+        std::size_t rows = 0;
+        for (const auto& output : outputs) {
+            if (curator::count_jsonl_records(output) == 0) {
+                continue;
+            }
+            std::istringstream input(output);
+            curator::DocumentBatch batch = curator::read_jsonl(input);
+            for (auto& record : batch.records) {
+                merged.records.push_back(std::move(record));
+            }
+            // First-seen order with duplicates removed, like a single read of the whole input.
+            for (const auto& column : batch.columns) {
+                if (std::find(merged.columns.begin(), merged.columns.end(), column) ==
+                    merged.columns.end()) {
+                    merged.columns.push_back(column);
+                }
+            }
+            rows += batch.records.size();
         }
-        std::cout << "curator-ray-api: processed " << partitions.size() << " partitions -> "
-                  << output_dir << "\n";
+
+        ensure_directory(output_dir);
+        const std::string output_path = output_dir + "/part-00000.jsonl";
+        std::ofstream out(output_path.c_str(), std::ios::binary);
+        if (!out) {
+            throw std::runtime_error("cannot open output file: " + output_path);
+        }
+        const std::vector<std::string>& fields =
+            description.output.fields.empty() ? merged.columns : description.output.fields;
+        if (rows == 0 && !fields.empty()) {
+            // Keep the CLI's "no records" shape: a single empty line.
+            out << '\n';
+        } else {
+            curator::write_jsonl(merged, out, fields, description.output.force_ascii);
+        }
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("failed to write output file: " + output_path);
+        }
+
+        std::cout << "curator-ray-api: " << rows << " records -> " << output_path << "\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "curator-ray-api: " << error.what() << '\n';

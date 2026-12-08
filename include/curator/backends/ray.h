@@ -1,50 +1,66 @@
 #ifndef CURATOR_BACKENDS_RAY_H
 #define CURATOR_BACKENDS_RAY_H
 
-// RayExecutor: the libray_api-backed executor backend — the C++ counterpart of
-// upstream's Ray-driven executor (backends/ray_actor_pool/executor.py). Unlike the
-// pure-helper ports in this directory, this header pulls in <ray/api.h>, whose
-// prebuilt headers require C++17 (std::string_view); it can therefore only be
-// compiled by the curator-ray-api targets (see src/ray_api/CMakeLists.txt), never
-// by the C++11 curator library itself.
+// RayExecutor: the libray_api-backed executor backend — the C++ counterpart of upstream's
+// Ray/Xenna execution path (backends/xenna/executor.py plus the Ray actor pool it builds). It runs
+// a pipeline of stages as one actor pool per stage: each stage's actors rebuild the stage from its
+// registry identity (class name + JSON config) and run process_data on the batches assigned to
+// them, and the batches produced by one stage become the input of the next.
 //
-// The driver-facing flow mirrors backends/utils.py + the Ray scheduler:
-//   * the executor configs are deep-merged in C++ (merge_executor_configs), the
-//     env_vars override warning is emitted (warn_on_env_var_override), and
-//     num_workers_per_node is validated (validate_num_workers_per_node)
-//   * the merged runtime_env.env_vars become per-task environment, applied by the
-//     worker inside the forked child before exec (never in the Ray worker itself)
-//   * one Ray task is submitted per file partition; each task runs a single
-//     curator-cpp invocation over the partition's files (one batch per partition,
-//     matching upstream FilePartitioningStage / JsonlReaderStage batching)
+// Only compiled into the curator-ray-api targets (C++17, see src/ray_api/CMakeLists.txt for the
+// ABI requirement).
+//
+// Driver-facing flow, mirroring backends/utils.py + the upstream executor config handling:
+//   * the executor configs are deep-merged in C++ (merge_executor_configs), the env_vars override
+//     warning is emitted (warn_on_env_var_override), and num_workers_per_node is validated
+//   * the merged runtime_env.env_vars plus --env-vars become each actor's runtime env
+//   * stage worker sizing (num_workers / num_workers_per_node) comes from the stage itself, as in
+//     the upstream Xenna stage specs
 
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "curator/backends/pipeline_spec.h"
+
 namespace curator {
 
 struct RayExecutorOptions {
-    // GCS address as host:port ("ray://" prefix is stripped; an empty address
-    // selects libray_api local mode). When empty, RAY_ADDRESS is consulted;
-    // "auto" is rejected because libray_api needs a literal address.
+    // GCS address as host:port ("ray://" prefix is stripped; an empty address selects
+    // libray_api local mode). When empty, RAY_ADDRESS is consulted; "auto" is rejected because
+    // libray_api needs a literal address.
     std::string address;
-    // Executor config paths, mirrors upstream executor_config /
-    // existing_executor_config (override deep-merged over base).
+    // Executor config paths, mirrors upstream executor_config / existing_executor_config
+    // (override deep-merged over base).
     std::string executor_config;
     std::string existing_executor_config;
     // JSON object of extra env vars, merged last (wins over config env_vars).
     std::string env_vars;
+    // Cluster size used to expand num_workers_per_node into a pool size. The C++ Ray API exposes
+    // no node list, so it is a driver option (default 1 = one node's worth of workers).
+    long long node_count = 1;
+    // Batches each actor may have in flight. The pool stays saturated without buffering the whole
+    // input, like the bounded queues of the upstream streaming pipeline.
+    std::size_t max_in_flight_per_stage = 8;
     bool verbose = false;
 };
 
-// File-partitioning strategies live in backends/partition.h (Ray-free, C++11);
-// ray.cc uses them to build the per-task inputs.
+// One stage's result after a pipeline run.
+struct StageRunStats {
+    std::string name;
+    long long num_workers = 0;
+    long long batches_in = 0;
+    long long batches_out = 0;
+    long long records_in = 0;
+    long long records_out = 0;
+    long long failures = 0;
+};
 
 class RayExecutor {
 public:
-    // Merges/validates the executor configs and builds the task environment;
-    // does not touch the Ray runtime yet (call init()).
+    // Merges/validates the executor configs and builds the actor environment; does not touch the Ray
+    // runtime yet (call init()).
     explicit RayExecutor(const RayExecutorOptions& options);
     ~RayExecutor();
 
@@ -52,17 +68,24 @@ public:
     // code_search_path is where Ray workers find libcurator-ray-worker.so.
     void init(const std::string& code_search_path);
 
-    // Submits one task per partition, waits, and reports per-partition results on
-    // stderr. Returns the number of failed partitions (0 = success).
-    int run_partitions(const std::vector<std::vector<std::string>>& partitions,
-                       const std::string& output_dir, const std::string& cpp_path,
-                       const std::vector<std::string>& pipeline) const;
+    // Runs the pipeline stage by stage over `batches` (each one JSONL text; the driver makes one
+    // batch per file partition, matching FilePartitioningStage / JsonlReaderStage batching). Each
+    // stage's actors process the batches assigned to them and the results become the next stage's
+    // input, so stages chain without materialising anything on disk. Returns the final stage's
+    // batches as JSONL strings, in input order. Throws std::runtime_error if any batch failed,
+    // after reporting all of them.
+    std::vector<std::string> run_pipeline(const std::vector<StagePlan>& plans,
+                                          const std::vector<std::string>& batches,
+                                          std::vector<StageRunStats>* stats = nullptr);
 
-    // Merged per-task environment (config env_vars + --env-vars), exposed for
-    // testing/diagnostics.
+    // Merged actor environment (config env_vars + --env-vars), exposed for testing/diagnostics.
     const std::vector<std::pair<std::string, std::string>>& env() const { return env_; }
 
 private:
+    // Runs one stage's actor pool over `batches`, returning the batches it produced in input order.
+    std::vector<std::string> run_stage(const StagePlan& plan, const std::vector<std::string>& batches,
+                                       StageRunStats* stats);
+
     RayExecutorOptions options_;
     std::vector<std::pair<std::string, std::string>> env_;
     bool initialized_;

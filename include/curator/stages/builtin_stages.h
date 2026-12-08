@@ -65,6 +65,11 @@ public:
     explicit TextLengthFilterStage(const std::string& config_json);
 
     std::string class_name() const override { return "TextLengthFilter"; }
+    bool has_batch_size() const override { return false; }
+    bool has_num_workers() const override { return has_num_workers_; }
+    long long num_workers() const override { return num_workers_; }
+    bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
+    double num_workers_per_node() const override { return num_workers_per_node_; }
     DocumentBatch process_data(DocumentBatch batch) override;
 
 private:
@@ -73,6 +78,10 @@ private:
     bool has_max_length_ = false;
     long long max_length_ = 0;
     std::string text_field_;
+    bool has_num_workers_ = false;
+    long long num_workers_ = 0;
+    bool has_num_workers_per_node_ = false;
+    double num_workers_per_node_ = 0.0;
 };
 
 // Exact-text deduplication within the batches this instance sees. Config:
@@ -85,12 +94,20 @@ public:
     std::string class_name() const override { return "ExactDuplicates"; }
     bool has_batch_size() const override { return true; }
     long long batch_size() const override { return batch_size_; }
+    bool has_num_workers() const override { return has_num_workers_; }
+    long long num_workers() const override { return num_workers_; }
+    bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
+    double num_workers_per_node() const override { return num_workers_per_node_; }
     DocumentBatch process_data(DocumentBatch batch) override;
 
 private:
     std::string text_field_;
     long long batch_size_ = 1;
     std::unordered_set<std::string> seen_;
+    bool has_num_workers_ = false;
+    long long num_workers_ = 0;
+    bool has_num_workers_per_node_ = false;
+    double num_workers_per_node_ = 0.0;
 };
 
 }  // namespace curator

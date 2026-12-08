@@ -47,14 +47,45 @@ if(TARGET curator)
     target_link_libraries(curator-ray-worker PRIVATE curator)
     target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc")
 else()
-    # Standalone: compile the backends sources next to the driver.
+    # Standalone: compile the backends sources next to the driver. The Ray worker
+    # rebuilds stages by name, so it needs the stage registry and every stage
+    # implementation reachable from build_stage().
     get_filename_component(CURATOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+    set(CURATOR_RAY_STAGE_SOURCES
+        "${CURATOR_ROOT}/src/detail/sha256.cc"
+        "${CURATOR_ROOT}/src/utils/column_utils.cc"
+        "${CURATOR_ROOT}/src/utils/grouping.cc"
+        "${CURATOR_ROOT}/src/utils/hash_utils.cc"
+        "${CURATOR_ROOT}/src/utils/writer_utils.cc"
+        "${CURATOR_ROOT}/src/stages/base.cc"
+        "${CURATOR_ROOT}/src/stages/builtin_stages.cc"
+        "${CURATOR_ROOT}/src/stages/registry.cc"
+        "${CURATOR_ROOT}/src/stages/deduplication/exact_dedup.cc"
+        "${CURATOR_ROOT}/src/stages/text/constants.cc"
+        "${CURATOR_ROOT}/src/stages/text/modifiers/c4.cc"
+        "${CURATOR_ROOT}/src/stages/text/modifiers/modifier.cc"
+        "${CURATOR_ROOT}/src/stages/text/modifiers/string.cc"
+        "${CURATOR_ROOT}/src/stages/text/modules.cc"
+        "${CURATOR_ROOT}/src/stages/text/text_utils.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/code.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/detail.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/factory.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/heuristic.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/histogram.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/per_extension.cc"
+        "${CURATOR_ROOT}/src/stages/text/filters/score_filter.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/resources.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/specs.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/utils/approx.cc")
     foreach(target curator-ray-worker curator-ray-api)
         target_sources(${target} PRIVATE
             "${CURATOR_ROOT}/src/backends/utils.cc"
+            "${CURATOR_ROOT}/src/backends/pipeline_spec.cc"
             "${CURATOR_ROOT}/src/stages/text/io/jsonl.cc"
-            "${CURATOR_ROOT}/src/python_semantics.cc")
-        target_include_directories(${target} PRIVATE "${CURATOR_ROOT}/include")
+            "${CURATOR_ROOT}/src/python_semantics.cc"
+            ${CURATOR_RAY_STAGE_SOURCES})
+        target_include_directories(${target} PRIVATE "${CURATOR_ROOT}/include"
+            "${CURATOR_ROOT}/src")
     endforeach()
     target_sources(curator-ray-api PRIVATE
         "${CURATOR_ROOT}/src/backends/partition.cc"

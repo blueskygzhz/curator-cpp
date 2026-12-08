@@ -191,7 +191,7 @@ TextLengthFilterStage::TextLengthFilterStage(const std::string& config_json)
     : ProcessingStage("TextLengthFilter") {
     const stage_detail::StageConfig config("TextLengthFilter", config_json);
     config.reject_unknown({"min_length", "max_length", "text_field", "name", "cpus", "gpus",
-                           "gpu_memory_gb", "batch_size"});
+                           "gpu_memory_gb", "batch_size", "num_workers", "num_workers_per_node"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
@@ -210,6 +210,10 @@ TextLengthFilterStage::TextLengthFilterStage(const std::string& config_json)
         throw std::invalid_argument("minimum text length exceeds maximum text length");
     }
     text_field_ = config.text("text_field").empty() ? "text" : config.text("text_field");
+    has_num_workers_ = config.has("num_workers");
+    num_workers_ = config.integer("num_workers", 0);
+    has_num_workers_per_node_ = config.has("num_workers_per_node");
+    num_workers_per_node_ = config.number("num_workers_per_node", 0.0);
 }
 
 DocumentBatch TextLengthFilterStage::process_data(DocumentBatch batch) {
@@ -235,7 +239,8 @@ DocumentBatch TextLengthFilterStage::process_data(DocumentBatch batch) {
 ExactDedupStage::ExactDedupStage(const std::string& config_json)
     : ProcessingStage("ExactDuplicates") {
     const stage_detail::StageConfig config("ExactDuplicates", config_json);
-    config.reject_unknown({"text_field", "batch_size", "name", "cpus", "gpus", "gpu_memory_gb"});
+    config.reject_unknown({"text_field", "batch_size", "name", "cpus", "gpus", "gpu_memory_gb",
+                           "num_workers", "num_workers_per_node"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
@@ -245,6 +250,10 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
         throw std::invalid_argument("batch_size must be positive");
     }
     text_field_ = config.text("text_field").empty() ? "text" : config.text("text_field");
+    has_num_workers_ = config.has("num_workers");
+    num_workers_ = config.integer("num_workers", 0);
+    has_num_workers_per_node_ = config.has("num_workers_per_node");
+    num_workers_per_node_ = config.number("num_workers_per_node", 0.0);
 }
 
 DocumentBatch ExactDedupStage::process_data(DocumentBatch batch) {
