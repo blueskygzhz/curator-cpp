@@ -47,6 +47,9 @@ struct RayExecutorOptions {
     // Longest the driver waits with work in flight and no batch finishing. A batch whose actor died
     // never resolves, so without this the run would wait forever (--stall-timeout-s).
     double stall_timeout_s = 600.0;
+    // GPUs the cluster offers, declared by the operator (--cluster-gpus), checked like cluster_cpus.
+    // 0 disables the check.
+    double cluster_gpus = 0.0;
     // Batches each actor may have in flight. The pool stays saturated without buffering the whole
     // input, like the bounded queues of the upstream streaming pipeline.
     std::size_t max_in_flight_per_stage = 8;

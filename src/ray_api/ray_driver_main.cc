@@ -114,7 +114,7 @@ std::string directory_of(const std::string& path) {
 
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
-    std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout;
+    std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
             else if (arg == "--num-nodes") node_count = value("--num-nodes");
             else if (arg == "--cluster-cpus") cluster_cpus = value("--cluster-cpus");
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
+            else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
@@ -145,7 +146,7 @@ int main(int argc, char** argv) {
         if (input_dir.empty() || output_dir.empty() || pipeline_path.empty()) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
-                "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] "
+                "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
                 "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -170,6 +171,12 @@ int main(int argc, char** argv) {
             options.stall_timeout_s = std::atof(stall_timeout.c_str());
             if (options.stall_timeout_s <= 0) {
                 throw std::invalid_argument("--stall-timeout-s must be positive");
+            }
+        }
+        if (!cluster_gpus.empty()) {
+            options.cluster_gpus = std::atof(cluster_gpus.c_str());
+            if (options.cluster_gpus <= 0) {
+                throw std::invalid_argument("--cluster-gpus must be positive");
             }
         }
         const curator::PipelineDescription description =

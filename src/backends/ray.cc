@@ -151,6 +151,17 @@ bool actor_runtime_env(const std::vector<std::pair<std::string, std::string>>& e
     return true;
 }
 
+// Exception text from libray_api can carry bytes of a freed buffer once an actor has died. Keep
+// the message readable in the log instead of echoing raw bytes.
+std::string printable(const std::string& text) {
+    std::string out;
+    for (const char c : text) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        out.push_back((u >= 0x20 && u < 0x7f) || c == '\n' ? c : '?');
+    }
+    return out;
+}
+
 bool has_prefix(const std::string& text, const std::string& prefix) {
     return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
 }
@@ -336,13 +347,20 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     const auto run_start = std::chrono::steady_clock::now();
     auto last_progress = run_start;
     const auto stall_timeout = std::chrono::duration<double>(options_.stall_timeout_s);
-    if (options_.cluster_cpus > 0) {
+    if (options_.cluster_cpus > 0 || options_.cluster_gpus > 0) {
         for (const StagePlan& plan : plans) {
             if (plan.class_name == "ExactDuplicates") {
                 continue;
             }
             const double need = static_cast<double>(plan.num_workers) * plan.resources.cpus;
-            if (need > options_.cluster_cpus) {
+            const double gpu_need = static_cast<double>(plan.num_workers) * plan.resources.gpus;
+            if (options_.cluster_gpus > 0 && gpu_need > options_.cluster_gpus) {
+                throw std::invalid_argument(plan.name + " needs " + py_float_repr(gpu_need) + " GPUs (" +
+                                            std::to_string(plan.num_workers) + " workers x " +
+                                            py_float_repr(plan.resources.gpus) + " each) but --cluster-gpus is " +
+                                            py_float_repr(options_.cluster_gpus));
+            }
+            if (options_.cluster_cpus > 0 && need > options_.cluster_cpus) {
                 throw std::invalid_argument(plan.name + " needs " + py_float_repr(need) + " CPUs (" +
                                             std::to_string(plan.num_workers) + " workers x " +
                                             py_float_repr(plan.resources.cpus) + " each) but --cluster-cpus is " +
@@ -483,7 +501,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                 result = *value;
             }
         } catch (const std::exception& error) {
-            result = std::string("ERR\n") + error.what();
+            result = std::string("ERR\n") + printable(error.what());
         }
         std::string text;
         if (has_prefix(result, "OK\n")) {
