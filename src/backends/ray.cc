@@ -334,6 +334,8 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
     // the stage before it has finished completely.
     const auto run_start = std::chrono::steady_clock::now();
+    auto last_progress = run_start;
+    const auto stall_timeout = std::chrono::duration<double>(options_.stall_timeout_s);
     if (options_.cluster_cpus > 0) {
         for (const StagePlan& plan : plans) {
             if (plan.class_name == "ExactDuplicates") {
@@ -599,6 +601,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         if (ready_ids.empty()) {
             return;
         }
+        last_progress = std::chrono::steady_clock::now();
         for (std::size_t s = 0; s < runs.size(); ++s) {
             StageRun& run = runs[s];
             std::deque<InFlight> remaining;
@@ -653,6 +656,12 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             }
             if (any_in_flight) {
                 wait_for_any();
+                if (std::chrono::steady_clock::now() - last_progress > stall_timeout) {
+                    throw std::runtime_error("no batch finished for " +
+                                             py_float_repr(options_.stall_timeout_s) +
+                                             " s with work in flight; an actor may have died "
+                                             "(see --stall-timeout-s)");
+                }
             } else if (!changed) {
                 throw std::logic_error("pipeline stalled: no work in flight and no stage can advance");
             }
