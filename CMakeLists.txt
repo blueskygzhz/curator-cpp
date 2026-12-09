@@ -59,6 +59,7 @@ add_library(curator STATIC
     src/tasks/ocr.cc
     src/third_party/cosmos_xenna/pipelines/private/resources.cc
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
+    src/third_party/cosmos_xenna/scheduling/data_structures.cc
     src/third_party/cosmos_xenna/scheduling/resources.cc
     src/third_party/cosmos_xenna/utils/approx.cc
     src/tasks/video.cc
@@ -137,6 +138,9 @@ if(BUILD_TESTING)
     add_executable(curator-cosmos-xenna-resources-tests tests/cosmos_xenna_resources_test.cc)
     target_link_libraries(curator-cosmos-xenna-resources-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_resources COMMAND curator-cosmos-xenna-resources-tests)
+    add_executable(curator-cosmos-xenna-data-structures-tests tests/cosmos_xenna_data_structures_test.cc)
+    target_link_libraries(curator-cosmos-xenna-data-structures-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_data_structures COMMAND curator-cosmos-xenna-data-structures-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
