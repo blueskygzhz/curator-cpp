@@ -36,15 +36,6 @@ bool throws_invalid_argument(const std::function<void()>& body) {
     return false;
 }
 
-bool throws_logic_error(const std::function<void()>& body) {
-    try {
-        body();
-    } catch (const std::logic_error&) {
-        return true;
-    }
-    return false;
-}
-
 curator::DocumentBatch parse(const std::string& jsonl) {
     std::istringstream input(jsonl);
     return curator::read_jsonl(input);
@@ -212,14 +203,17 @@ void check_text_length_filter() {
 void check_exact_dedup() {
     std::shared_ptr<curator::ProcessingStage> stage = curator::build_stage("ExactDuplicates", "{}");
     check(stage->has_batch_size() && stage->batch_size() == 1, "default batch_size is 1");
-    check(throws_logic_error([&] { stage->process_data(parse("{\"text\":\"a\",\"id\":1}\n")); }),
-          "ExactDuplicates must refuse per-batch execution (it is a whole-input barrier)");
+    check(stage->is_barrier(), "ExactDuplicates must declare itself a barrier");
 
     // Whole-input semantics: a duplicate in a later batch is removed too, first occurrence wins,
-    // and the internal ID column does not leak into the output.
-    const curator::DocumentBatch whole = curator::exact_dedup_whole_input(
-        parse("{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n{\"text\":\"a\",\"id\":2}\n"
-              "{\"text\":\"c\",\"id\":5}\n"));
+    // and the internal ID column does not leak into the output. The registry-built stage, run on
+    // the whole input, must equal the direct exact_dedup_whole_input result.
+    const std::string dup_input =
+        "{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n{\"text\":\"a\",\"id\":2}\n"
+        "{\"text\":\"c\",\"id\":5}\n";
+    const curator::DocumentBatch whole = curator::exact_dedup_whole_input(parse(dup_input));
+    check(serialise(stage->process_data(parse(dup_input))) == serialise(whole),
+          "ExactDuplicates process_data must equal the whole-input dedup");
     check(serialise(whole) == "{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\",\"id\":3}\n{\"text\":\"c\",\"id\":5}\n",
           "whole-input dedup keeps the first occurrence in input order");
     check(whole.columns == std::vector<std::string>({"text", "id"}),

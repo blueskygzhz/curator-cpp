@@ -5,6 +5,7 @@
 
 #include "curator/python_semantics.h"
 #include "curator/stages/config_json.h"
+#include "curator/stages/deduplication/exact_dedup.h"
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/filters/factory.h"
 #include "curator/stages/text/io/jsonl.h"
@@ -277,13 +278,9 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
 }
 
 DocumentBatch ExactDedupStage::process_data(DocumentBatch batch) {
-    // Refuse rather than keep per-worker state: a per-batch seen-set only removes duplicates within
-    // one actor, which is not the whole-input result. The Ray executor runs this stage through
-    // exact_dedup_whole_input on the driver instead.
-    (void)batch;
-    throw std::logic_error(
-        "ExactDuplicates is a whole-input barrier and cannot run per batch; "
-        "run it through the executor (exact_dedup_whole_input)");
+    // Called once with the whole input (is_barrier): a per-batch seen-set would only remove
+    // duplicates within one batch, so the dedup runs over every record at once.
+    return exact_dedup_whole_input(std::move(batch), text_field_, normalize_text_);
 }
 
 }  // namespace curator

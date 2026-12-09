@@ -89,13 +89,14 @@ private:
 
 // Exact-text deduplication over one whole input. Config: {"text_field": "text",
 // "normalize_text": false, "batch_size": N?}. Deduplication needs every record at once, so this
-// stage is a driver-side barrier: the Ray executor runs it through exact_dedup_whole_input and never
-// hands it to a worker. process_data() therefore refuses per-batch execution.
+// stage is a barrier (is_barrier): the executor merges the whole input and calls process_data once
+// on it, which runs exact_dedup_whole_input.
 class ExactDedupStage : public ProcessingStage {
 public:
     explicit ExactDedupStage(const std::string& config_json);
 
     std::string class_name() const override { return "ExactDuplicates"; }
+    bool is_barrier() const override { return true; }
     bool has_batch_size() const override { return true; }
     long long batch_size() const override { return batch_size_; }
     std::string runtime_env() const override { return runtime_env_; }
