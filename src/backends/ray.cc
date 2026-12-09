@@ -302,6 +302,7 @@ struct StageRun {
     std::vector<ray::ActorHandle<StageActor>> actors;
     std::vector<long long> generation;
     std::vector<bool> restart_needed;
+    bool actors_created = false;
     std::deque<std::pair<std::size_t, std::string>> pending;
     std::deque<InFlight> in_flight;
     std::map<std::size_t, std::string> done;
@@ -383,12 +384,23 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             ",\"reset_workers_on_failure\":" +
             (stage_reset_workers_on_failure(plans[s], pipeline_) ? "true" : "false") + "}";
         run.has_runtime_env = actor_runtime_env(env_, plans[s].runtime_env_json, &run.runtime_env);
-        run.generation.assign(static_cast<std::size_t>(plans[s].num_workers), 0);
-        run.restart_needed.assign(static_cast<std::size_t>(plans[s].num_workers), false);
-        for (long long index = 0; index < plans[s].num_workers; ++index) {
+    }
+
+    // A stage's actor pool is created when the stage first has work and killed when it finishes.
+    // Creating every pool up front deadlocks once the pools together ask for more CPU than the
+    // cluster has: a downstream pool would wait for resources that only an upstream pool, still
+    // running, holds.
+    const auto ensure_actors = [&](StageRun& run) {
+        if (run.actors_created || run.barrier) {
+            return;
+        }
+        run.generation.assign(static_cast<std::size_t>(run.plan.num_workers), 0);
+        run.restart_needed.assign(static_cast<std::size_t>(run.plan.num_workers), false);
+        for (long long index = 0; index < run.plan.num_workers; ++index) {
             run.actors.push_back(create_actor(run, static_cast<std::size_t>(index)));
         }
-    }
+        run.actors_created = true;
+    };
 
     const auto kill_all = [&]() {
         for (StageRun& run : runs) {
@@ -505,6 +517,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         }
         bool submitted = false;
         while (!run.pending.empty() && run.in_flight.size() < window) {
+            ensure_actors(run);
             if (std::find(run.restart_needed.begin(), run.restart_needed.end(), true) !=
                 run.restart_needed.end()) {
                 drain(s);
@@ -532,7 +545,12 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     };
 
     const auto finish_stage = [&](std::size_t s) {
-        runs[s].finished = true;
+        StageRun& run = runs[s];
+        for (auto& actor : run.actors) {
+            actor.Kill();
+        }
+        run.actors.clear();
+        run.finished = true;
         if (s + 1 < runs.size()) {
             runs[s + 1].input_closed = true;
         }
