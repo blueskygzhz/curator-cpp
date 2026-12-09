@@ -61,6 +61,7 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
     src/third_party/cosmos_xenna/scheduling/data_structures.cc
+    src/third_party/cosmos_xenna/scheduling/fragmentation_allocation_algorithms.cc
     src/third_party/cosmos_xenna/scheduling/naiive_worker_allocation.cc
     src/third_party/cosmos_xenna/scheduling/resources.cc
     src/third_party/cosmos_xenna/utils/approx.cc
@@ -73,6 +74,11 @@ add_library(curator STATIC
     src/utils/prompts.cc
     src/utils/writer_utils.cc)
 add_library(curator::curator ALIAS curator)
+# The Rust code does not fuse multiply and add; keep the same rounding for the fragmentation port.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(src/third_party/cosmos_xenna/scheduling/fragmentation_allocation_algorithms.cc
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 target_include_directories(curator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(curator PUBLIC cxx_std_11)
@@ -149,6 +155,9 @@ if(BUILD_TESTING)
     add_executable(curator-cosmos-xenna-naiive-worker-allocation-tests tests/cosmos_xenna_naiive_worker_allocation_test.cc)
     target_link_libraries(curator-cosmos-xenna-naiive-worker-allocation-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_naiive_worker_allocation COMMAND curator-cosmos-xenna-naiive-worker-allocation-tests)
+    add_executable(curator-cosmos-xenna-fragmentation-tests tests/cosmos_xenna_fragmentation_test.cc)
+    target_link_libraries(curator-cosmos-xenna-fragmentation-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_fragmentation COMMAND curator-cosmos-xenna-fragmentation-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
