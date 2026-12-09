@@ -37,8 +37,6 @@ endif()
 
 add_library(curator-ray-worker SHARED ray_worker.cc)
 add_executable(curator-ray-api ray_driver_main.cc)
-# Xenna backend: driver-side segment layout and barrier handling (no Ray API calls).
-target_sources(curator-ray-api PRIVATE xenna_backend.cc)
 
 # The backends integration: driver-side executor-config merge / env-override
 # warning / sizing validation run against the ported C++ backends logic, and the

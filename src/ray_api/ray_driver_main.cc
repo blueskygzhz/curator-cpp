@@ -25,10 +25,7 @@
 #include "curator/backends/partition.h"
 #include "curator/backends/pipeline_spec.h"
 #include "curator/backends/ray.h"
-#include "curator/backends/xenna_bridge.h"
 #include "curator/stages/text/io/jsonl.h"
-
-#include "stage_actor.h"  // stage-worker mode reuses the actor's batch logic
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -115,77 +112,9 @@ std::string directory_of(const std::string& path) {
 
 }  // namespace
 
-// stage-worker mode: runs one stage in this process for an external scheduler (the Xenna bridge in
-// tools/xenna_runner.py). Protocol, one message per line on stdin/stdout:
-//   startup : "READY" once the stage is built and set up, or "ERR <json string>" and exit
-//   request : a JSON string holding one JSONL batch
-//   reply   : "OK <json string>" with the output JSONL, or "ERR <json string>" with the message
-// The stage is built and set up once, before the first request, exactly like a Ray stage actor.
-// Retries are left to the scheduler, so the actor runs with one attempt and no restart policy.
-int stage_worker_main(int argc, char** argv) {
-    std::string class_name, config = "{}";
-    for (int i = 2; i < argc; ++i) {
-        const std::string option = argv[i];
-        if (i + 1 >= argc) {
-            std::cerr << "curator-ray-api: missing value for " << option << "\n";
-            return 2;
-        }
-        if (option == "--class") {
-            class_name = argv[++i];
-        } else if (option == "--config") {
-            config = argv[++i];
-        } else {
-            std::cerr << "curator-ray-api: unknown stage-worker option: " << option << "\n";
-            return 2;
-        }
-    }
-    if (class_name.empty()) {
-        std::cerr << "curator-ray-api: stage-worker requires --class\n";
-        return 2;
-    }
-    StageActor* actor = StageActor::FactoryCreate(class_name, config, "");
-    const std::string init_error = actor->Init();
-    if (!init_error.empty()) {
-        std::cout << "ERR " << curator::encode_json_string(init_error) << '\n' << std::flush;
-        delete actor;
-        return 1;
-    }
-    // Announces that the stage is built and set up, so the scheduler can tell a failed setup from a
-    // batch failure.
-    std::cout << "READY\n" << std::flush;
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        std::string reply;
-        try {
-            const std::string batch = curator::decode_json_string(line);
-            const std::string result = actor->ProcessBatch(batch);
-            if (result.compare(0, 3, "OK\n") == 0) {
-                reply = "OK " + curator::encode_json_string(result.substr(3));
-            } else {
-                const std::size_t newline = result.find('\n');
-                const std::string message = newline == std::string::npos ? result : result.substr(newline + 1);
-                reply = "ERR " + curator::encode_json_string(message);
-            }
-        } catch (const std::exception& error) {
-            reply = std::string("ERR ") + curator::encode_json_string(error.what());
-        }
-        std::cout << reply << '\n' << std::flush;
-    }
-    delete actor;
-    return 0;
-}
-
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "stage-worker") {
-        return stage_worker_main(argc, argv);
-    }
     curator::RayExecutorOptions options;
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
-    // --backend ray (default, libray_api actor pools) or xenna (upstream cosmos_xenna, via tools/xenna_runner.py).
-    std::string backend = "ray", python_bin = "python3", xenna_runner, work_dir;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -204,10 +133,6 @@ int main(int argc, char** argv) {
             else if (arg == "--cluster-cpus") cluster_cpus = value("--cluster-cpus");
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
             else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
-            else if (arg == "--backend") backend = value("--backend");
-            else if (arg == "--python") python_bin = value("--python");
-            else if (arg == "--xenna-runner") xenna_runner = value("--xenna-runner");
-            else if (arg == "--work-dir") work_dir = value("--work-dir");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
@@ -221,7 +146,7 @@ int main(int argc, char** argv) {
         if (input_dir.empty() || output_dir.empty() || pipeline_path.empty()) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
-                "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] [--backend ray|xenna] [--python EXE] [--xenna-runner FILE] [--work-dir DIR] "
+                "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
                 "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -306,44 +231,16 @@ int main(int argc, char** argv) {
         // The workers load StageActor from libcurator-ray-worker.so, which lives next to this
         // driver binary.
         char self[4096];
-        std::string search_path = ".", self_path;
-        if (const ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1); length > 0) {
-            self[length] = '\0';
-            self_path = self;
+        std::string search_path = ".";
+        if (readlink("/proc/self/exe", self, sizeof self) > 0) {
             search_path = directory_of(self);
         }
         curator::RayExecutor executor(options);
+        executor.init(search_path);
 
         std::vector<curator::StageRunStats> stats;
-        std::vector<std::string> outputs;
-        if (backend == "xenna") {
-            // Upstream Xenna schedules the stages; the RayExecutor above only resolved the executor
-            // config (env, pipeline knobs) and did not connect to Ray.
-            if (xenna_runner.empty()) {
-                xenna_runner = search_path + "/../tools/xenna_runner.py";
-            }
-            if (self_path.empty()) {
-                throw std::runtime_error("cannot locate this binary for the stage workers");
-            }
-            curator::XennaRunOptions xenna;
-            xenna.python = python_bin;
-            xenna.runner = xenna_runner;
-            xenna.worker_binary = self_path;
-            xenna.ray_address = options.address;
-            if (xenna.ray_address.empty() && std::getenv("RAY_ADDRESS") != nullptr) {
-                xenna.ray_address = std::getenv("RAY_ADDRESS");
-            }
-            xenna.work_dir = work_dir;
-            xenna.env = executor.env();
-            xenna.pipeline = executor.pipeline_options();
-            xenna.verbose = options.verbose;
-            outputs = curator::run_xenna_pipeline(xenna, plans, batches, &stats);
-        } else if (backend == "ray") {
-            executor.init(search_path);
-            outputs = executor.run_pipeline(plans, batches, &stats);
-        } else {
-            throw std::invalid_argument("unknown --backend: " + backend + " (ray or xenna)");
-        }
+        const std::vector<std::string> outputs =
+            executor.run_pipeline(plans, batches, &stats);
         batches.clear();
 
         // The final stage's batches, concatenated in order. The output column list is the union of
