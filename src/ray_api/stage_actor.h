@@ -11,6 +11,7 @@
 // cannot carry a polymorphic stage. Batches travel as JSONL text for the same reason.
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace curator {
@@ -63,6 +64,9 @@ private:
     // Opaque so this header does not pull in curator/ transitively; see ray_worker.cc.
     std::shared_ptr<curator::ProcessingStage> stage_;
     bool initialized_ = false;
+    // Guards the one-time build and setup in Init(). Batches run without it, so calls on one actor
+    // still overlap when max_concurrency allows; only the lazy first-use construction is serialised.
+    std::mutex init_mutex_;
 };
 
 #endif

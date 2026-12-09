@@ -92,6 +92,7 @@ StageActor* StageActor::FactoryCreate(std::string class_name, std::string config
 }
 
 std::string StageActor::Init() {
+    std::lock_guard<std::mutex> lock(init_mutex_);
     if (stage_ || !error_.empty()) {
         return error_;
     }
@@ -128,15 +129,14 @@ void StageActor::Setup() {
 }
 
 std::string StageActor::ProcessBatch(std::string batch_jsonl) {
-    if (!stage_ || !error_.empty()) {
-        const std::string build_error = Init();
-        if (!build_error.empty()) {
-            return "ERR\n" + build_error;
-        }
+    // Build and set up once (Init takes init_mutex_). The batch itself runs without a lock, so
+    // calls on this actor still overlap as max_concurrency allows.
+    const std::string build_error = Init();
+    if (!build_error.empty()) {
+        return "ERR\n" + build_error;
     }
     curator::ProcessingStage* stage = stage_.get();
     try {
-        Setup();
         std::istringstream input(batch_jsonl);
         curator::DocumentBatch batch = curator::read_jsonl(input);
         const std::vector<std::string> columns = batch.columns;
