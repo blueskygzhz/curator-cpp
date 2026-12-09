@@ -195,8 +195,15 @@ int main(int argc, char** argv) {
         if (options.verbose) {
             for (std::size_t index = 0; index < plans.size(); ++index) {
                 std::cerr << "curator-ray-api: stage " << index << " " << plans[index].name << " ("
-                          << plans[index].class_name << ") " << plans[index].num_workers
-                          << " workers, batch_size " << plans[index].batch_size << "\n";
+                          << plans[index].class_name << ") ";
+                if (plans[index].class_name == "ExactDuplicates") {
+                    // Whole-input barrier on the driver: no actor pool, so no worker count applies.
+                    std::cerr << "driver barrier";
+                } else {
+                    std::cerr << plans[index].num_workers << " workers, batch_size "
+                              << plans[index].batch_size;
+                }
+                std::cerr << "\n";
             }
         }
 
