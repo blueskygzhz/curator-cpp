@@ -61,6 +61,7 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
     src/third_party/cosmos_xenna/scheduling/data_structures.cc
+    src/third_party/cosmos_xenna/scheduling/naiive_worker_allocation.cc
     src/third_party/cosmos_xenna/scheduling/resources.cc
     src/third_party/cosmos_xenna/utils/approx.cc
     src/tasks/video.cc
@@ -145,6 +146,9 @@ if(BUILD_TESTING)
     add_executable(curator-cosmos-xenna-allocator-tests tests/cosmos_xenna_allocator_test.cc)
     target_link_libraries(curator-cosmos-xenna-allocator-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_allocator COMMAND curator-cosmos-xenna-allocator-tests)
+    add_executable(curator-cosmos-xenna-naiive-worker-allocation-tests tests/cosmos_xenna_naiive_worker_allocation_test.cc)
+    target_link_libraries(curator-cosmos-xenna-naiive-worker-allocation-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_naiive_worker_allocation COMMAND curator-cosmos-xenna-naiive-worker-allocation-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
