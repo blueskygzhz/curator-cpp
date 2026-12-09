@@ -292,10 +292,16 @@ std::vector<std::string> run_exact_dedup_barrier(const StagePlan& plan,
 namespace {
 
 // One sub-batch submitted to a stage's actor pool and not yet collected.
+// How many times a batch whose actor died is resubmitted to the replacement actor before it counts
+// as a failed batch.
+constexpr int kMaxActorRetries = 2;
+
 struct InFlight {
     std::size_t seq;
     std::size_t slot;
     ray::ObjectRef<std::string> ref;
+    // Copy of the batch, kept so it can be resubmitted if its actor dies.
+    std::string text;
 };
 
 // Run state of one stage. The stage receives its input as sub-batches (each input item split by
@@ -320,6 +326,8 @@ struct StageRun {
     std::chrono::steady_clock::time_point finished_at;
     std::deque<std::pair<std::size_t, std::string>> pending;
     std::deque<InFlight> in_flight;
+    std::map<std::size_t, int> retries;
+    std::vector<bool> actor_lost;
     std::map<std::size_t, std::string> done;
     std::vector<std::string> barrier_input;
     std::size_t next_seq = 0;
@@ -347,6 +355,13 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     const auto run_start = std::chrono::steady_clock::now();
     auto last_progress = run_start;
     const auto stall_timeout = std::chrono::duration<double>(options_.stall_timeout_s);
+    for (const StagePlan& plan : plans) {
+        if (plan.class_name != "ExactDuplicates" && plan.resources.gpus > 0 && options_.cluster_gpus <= 0) {
+            throw std::invalid_argument(plan.name + " requests " + py_float_repr(plan.resources.gpus) +
+                                        " GPUs per worker but --cluster-gpus is not set; declare the GPUs "
+                                        "the cluster offers so placement can be checked before the run");
+        }
+    }
     if (options_.cluster_cpus > 0 || options_.cluster_gpus > 0) {
         for (const StagePlan& plan : plans) {
             if (plan.class_name == "ExactDuplicates") {
@@ -435,6 +450,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         }
         run.generation.assign(static_cast<std::size_t>(run.plan.num_workers), 0);
         run.restart_needed.assign(static_cast<std::size_t>(run.plan.num_workers), false);
+        run.actor_lost.assign(static_cast<std::size_t>(run.plan.num_workers), false);
         for (long long index = 0; index < run.plan.num_workers; ++index) {
             run.actors.push_back(create_actor(run, static_cast<std::size_t>(index)));
         }
@@ -492,6 +508,45 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     };
 
     // Collects one finished sub-batch. A failed sub-batch contributes an empty output, as before.
+    // Waits until one sub-batch's result is ready, bounded by the stall timeout. Get() without this
+    // would block forever on a batch whose actor died, and the stall check in the main loop does not
+    // run while drain() is blocked here.
+    const auto stalled = [&]() {
+        return std::chrono::steady_clock::now() - last_progress > stall_timeout;
+    };
+    // False when no result arrived within the stall timeout: the caller treats that batch as lost.
+    const auto await_ready = [&](const ray::ObjectRef<std::string>& ref) {
+        while (ray::Wait(std::vector<ray::ObjectRef<std::string>>{ref}, 1, 500).ready.empty()) {
+            if (stalled()) {
+                return false;
+            }
+        }
+        last_progress = std::chrono::steady_clock::now();
+        return true;
+    };
+
+    // The actor of this sub-batch is gone. Its slot is replaced before the next submission, and every
+    // batch that was in flight on that slot is resubmitted to the replacement, up to kMaxActorRetries
+    // times per batch. After that the batch counts as failed.
+    const auto lost = [&](std::size_t s, InFlight& item, const std::string& reason) {
+        StageRun& run = runs[s];
+        run.actor_lost[item.slot] = true;
+        run.restart_needed[item.slot] = true;
+        const int used = run.retries[item.seq];
+        if (used < kMaxActorRetries) {
+            run.retries[item.seq] = used + 1;
+            std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
+                      << " lost its actor (" << reason << "), resubmitting (attempt " << used + 2
+                      << ")\n";
+            run.pending.emplace_front(item.seq, item.text);
+            return;
+        }
+        ++run.failures;
+        std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
+                  << " lost its actor (" << reason << ") with no retries left\n";
+        run.done[item.seq] = std::string();
+    };
+
     const auto resolve = [&](std::size_t s, InFlight& item) {
         StageRun& run = runs[s];
         std::string result;
@@ -501,7 +556,8 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                 result = *value;
             }
         } catch (const std::exception& error) {
-            result = std::string("ERR\n") + printable(error.what());
+            lost(s, item, printable(error.what()));
+            return;
         }
         std::string text;
         if (has_prefix(result, "OK\n")) {
@@ -535,6 +591,14 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         while (!run.in_flight.empty()) {
             InFlight item = std::move(run.in_flight.front());
             run.in_flight.pop_front();
+            if (run.actor_lost[item.slot]) {
+                lost(s, item, "its actor is gone");
+                continue;
+            }
+            if (!await_ready(item.ref)) {
+                lost(s, item, "no result within the stall timeout");
+                continue;
+            }
             resolve(s, item);
         }
         for (std::size_t slot = 0; slot < run.actors.size(); ++slot) {
@@ -545,6 +609,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             ++run.generation[slot];
             run.actors[slot] = create_actor(run, slot);
             run.restart_needed[slot] = false;
+            run.actor_lost[slot] = false;
         }
     };
 
@@ -564,9 +629,11 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             std::pair<std::size_t, std::string> item = std::move(run.pending.front());
             run.pending.pop_front();
             const std::size_t slot = item.first % run.actors.size();
+            std::string copy = item.second;
             run.in_flight.push_back(InFlight{
                 item.first, slot,
-                run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(item.second))});
+                run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(item.second)),
+                std::move(copy)});
             if (!run.has_started) {
                 run.has_started = true;
                 run.started_at = std::chrono::steady_clock::now();
@@ -616,10 +683,9 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         for (const auto& ref : ready) {
             ready_ids.insert(ref.ID());
         }
-        if (ready_ids.empty()) {
-            return;
+        if (!ready_ids.empty()) {
+            last_progress = std::chrono::steady_clock::now();
         }
-        last_progress = std::chrono::steady_clock::now();
         for (std::size_t s = 0; s < runs.size(); ++s) {
             StageRun& run = runs[s];
             std::deque<InFlight> remaining;
@@ -628,12 +694,31 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                 run.in_flight.pop_front();
                 if (ready_ids.count(item.ref.ID()) > 0) {
                     resolve(s, item);
+                } else if (run.actor_lost[item.slot]) {
+                    lost(s, item, "its actor is gone");
                 } else {
                     remaining.push_back(std::move(item));
                 }
             }
             run.in_flight.swap(remaining);
         }
+    };
+
+    // No batch finished within the stall timeout. Ray does not report a dead actor's pending refs, so
+    // every batch still in flight is treated as lost: its slot's actor is replaced and the batch is
+    // resubmitted, within kMaxActorRetries per batch. Retries are bounded, so this terminates.
+    const auto recover_stall = [&]() {
+        std::cerr << "curator-ray-api: no batch finished for " << py_float_repr(options_.stall_timeout_s)
+                  << " s with work in flight; treating those batches' actors as lost\n";
+        for (std::size_t s = 0; s < runs.size(); ++s) {
+            StageRun& run = runs[s];
+            while (!run.in_flight.empty()) {
+                InFlight item = std::move(run.in_flight.front());
+                run.in_flight.pop_front();
+                lost(s, item, "no result within the stall timeout");
+            }
+        }
+        last_progress = std::chrono::steady_clock::now();
     };
 
     try {
@@ -674,11 +759,8 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             }
             if (any_in_flight) {
                 wait_for_any();
-                if (std::chrono::steady_clock::now() - last_progress > stall_timeout) {
-                    throw std::runtime_error("no batch finished for " +
-                                             py_float_repr(options_.stall_timeout_s) +
-                                             " s with work in flight; an actor may have died "
-                                             "(see --stall-timeout-s)");
+                if (stalled()) {
+                    recover_stall();
                 }
             } else if (!changed) {
                 throw std::logic_error("pipeline stalled: no work in flight and no stage can advance");
