@@ -92,6 +92,10 @@ public:
     // The executors call process_data once per batch. The default raises: a stage that only
     // carries metadata (planning-only stages and the test fixtures) must not be run.
     virtual DocumentBatch process_data(DocumentBatch batch);
+    // A barrier stage must see its whole input at once (deduplication, grouping by document id, ...).
+    // Executors then merge every upstream output into one batch and call process_data once on it,
+    // instead of handing the stage per-worker sub-batches.
+    virtual bool is_barrier() const { return false; }
 
     // setup_on_node / setup: per-node and per-worker one-time hooks. The defaults do nothing,
     // matching ProcessingStage's no-op implementations upstream.
