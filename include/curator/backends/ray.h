@@ -95,13 +95,15 @@ public:
                                           const std::vector<std::string>& batches,
                                           std::vector<StageRunStats>* stats = nullptr);
 
+    // Resolved pipeline knobs (execution mode, ignore_failures, intervals), shared with the Xenna backend.
+    const PipelineOptions& pipeline_options() const { return pipeline_; }
+
     // Merged actor environment (config env_vars + --env-vars), exposed for testing/diagnostics.
     const std::vector<std::pair<std::string, std::string>>& env() const { return env_; }
 
 private:
     // Resolved pipeline knobs (options_.pipeline, or the Xenna defaults when no executor config
     // supplied them).
-    const PipelineOptions& pipeline_options() const { return pipeline_; }
 
     RayExecutorOptions options_;
     PipelineOptions pipeline_;

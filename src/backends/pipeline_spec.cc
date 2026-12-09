@@ -202,9 +202,11 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
                                             " num_workers() must be at least 1");
             }
             plan.num_workers = sizing.num_workers;
+            plan.has_num_workers = true;
         } else if (sizing.has_num_workers_per_node) {
             plan.num_workers = get_num_workers_for_nodes(sizing.num_workers_per_node, node_count,
                                                          spec.name);
+            plan.has_num_workers = true;
         }
         plan.resources = stage->resources();
         // XennaStageAdapter.env_info: the stage's own runtime_env is what its actors receive.

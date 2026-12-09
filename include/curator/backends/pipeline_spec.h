@@ -80,6 +80,9 @@ struct StagePlan {
     // Number of actors in this stage's pool: num_workers() when set, num_workers_per_node() times
     // node_count when set, otherwise one. Never 0.
     long long num_workers = 1;
+    // True when the stage fixed its pool size (num_workers() or num_workers_per_node()). Xenna's
+    // autoscaler sizes a stage without one, so the Xenna backend passes num_workers only when set.
+    bool has_num_workers = false;
     Resources resources;
     // Stage-supplied Ray runtime env (ProcessingStage::runtime_env(), a raw JSON object fragment;
     // empty when unset). Upstream's XennaStageAdapter.env_info forwards exactly this to the stage's
