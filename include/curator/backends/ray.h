@@ -40,6 +40,10 @@ struct RayExecutorOptions {
     // Cluster size used to expand num_workers_per_node into a pool size. The C++ Ray API exposes
     // no node list, so it is a driver option (default 1 = one node's worth of workers).
     long long node_count = 1;
+    // Total CPUs the cluster offers, declared by the operator (--cluster-cpus). libray_api exposes no
+    // resource query, so when this is set the driver rejects, before starting anything, a stage whose
+    // num_workers x cpus cannot fit. 0 disables the check.
+    double cluster_cpus = 0.0;
     // Batches each actor may have in flight. The pool stays saturated without buffering the whole
     // input, like the bounded queues of the upstream streaming pipeline.
     std::size_t max_in_flight_per_stage = 8;

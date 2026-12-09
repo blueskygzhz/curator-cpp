@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <set>
@@ -303,6 +304,9 @@ struct StageRun {
     std::vector<long long> generation;
     std::vector<bool> restart_needed;
     bool actors_created = false;
+    bool has_started = false;
+    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point finished_at;
     std::deque<std::pair<std::size_t, std::string>> pending;
     std::deque<InFlight> in_flight;
     std::map<std::size_t, std::string> done;
@@ -329,6 +333,21 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
     // the stage before it has finished completely.
+    const auto run_start = std::chrono::steady_clock::now();
+    if (options_.cluster_cpus > 0) {
+        for (const StagePlan& plan : plans) {
+            if (plan.class_name == "ExactDuplicates") {
+                continue;
+            }
+            const double need = static_cast<double>(plan.num_workers) * plan.resources.cpus;
+            if (need > options_.cluster_cpus) {
+                throw std::invalid_argument(plan.name + " needs " + py_float_repr(need) + " CPUs (" +
+                                            std::to_string(plan.num_workers) + " workers x " +
+                                            py_float_repr(plan.resources.cpus) + " each) but --cluster-cpus is " +
+                                            py_float_repr(options_.cluster_cpus));
+            }
+        }
+    }
     const bool streaming = pipeline_.execution_mode != ExecutionMode::kBatch;
     if (options_.verbose) {
         std::cerr << "curator-ray-api: execution mode " << (streaming ? "STREAMING" : "BATCH")
@@ -528,6 +547,10 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             run.in_flight.push_back(InFlight{
                 item.first, slot,
                 run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(item.second))});
+            if (!run.has_started) {
+                run.has_started = true;
+                run.started_at = std::chrono::steady_clock::now();
+            }
             submitted = true;
         }
         return submitted;
@@ -546,6 +569,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
 
     const auto finish_stage = [&](std::size_t s) {
         StageRun& run = runs[s];
+        run.finished_at = std::chrono::steady_clock::now();
         for (auto& actor : run.actors) {
             actor.Kill();
         }
@@ -645,6 +669,9 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                                      std::to_string(run.next_seq) + " batches failed");
         }
     }
+    const auto secs = [&](std::chrono::steady_clock::time_point tp) {
+        return std::chrono::duration<double>(tp - run_start).count();
+    };
     std::vector<StageRunStats> collected;
     collected.reserve(runs.size());
     for (std::size_t s = 0; s < runs.size(); ++s) {
@@ -663,6 +690,10 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             }
             std::cerr << ") " << done.batches_in << " -> " << done.batches_out << " batches, "
                       << done.records_in << " -> " << done.records_out << " records\n";
+            if (run.has_started) {
+                std::cerr << "curator-ray-api: stage " << s << " " << done.name << " active "
+                          << secs(run.started_at) << "s-" << secs(run.finished_at) << "s\n";
+            }
         }
     }
     if (stats != nullptr) {

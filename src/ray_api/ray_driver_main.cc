@@ -114,7 +114,7 @@ std::string directory_of(const std::string& path) {
 
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
-    std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count;
+    std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -130,6 +130,7 @@ int main(int argc, char** argv) {
             else if (arg == "--files-per-partition") files_per_partition = value("--files-per-partition");
             else if (arg == "--blocksize") blocksize = value("--blocksize");
             else if (arg == "--num-nodes") node_count = value("--num-nodes");
+            else if (arg == "--cluster-cpus") cluster_cpus = value("--cluster-cpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
@@ -143,7 +144,7 @@ int main(int argc, char** argv) {
         if (input_dir.empty() || output_dir.empty() || pipeline_path.empty()) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
-                "[--files-per-partition N | --blocksize S] [--num-nodes N] "
+                "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] "
                 "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -158,6 +159,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!cluster_cpus.empty()) {
+            options.cluster_cpus = std::atof(cluster_cpus.c_str());
+            if (options.cluster_cpus <= 0) {
+                throw std::invalid_argument("--cluster-cpus must be positive");
+            }
+        }
         const curator::PipelineDescription description =
             curator::read_pipeline_description(pipeline_path);
         const std::vector<curator::StagePlan> plans =
