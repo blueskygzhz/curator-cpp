@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
+#include <map>
+#include <set>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -237,179 +240,6 @@ void RayExecutor::init(const std::string& code_search_path) {
     initialized_ = true;
 }
 
-std::vector<std::string> RayExecutor::run_stage(const StagePlan& plan,
-                                                const std::vector<std::string>& batches,
-                                                StageRunStats* stats) {
-    stats->name = plan.name;
-    stats->num_workers = plan.num_workers;
-    stats->batches_in = static_cast<long long>(batches.size());
-    for (const auto& batch : batches) {
-        stats->records_in += count_jsonl_records(batch);
-    }
-
-    std::vector<std::string> stage_batches;
-    for (const auto& batch : batches) {
-        std::vector<std::string> split = split_jsonl_batches(batch, plan.batch_size);
-        stage_batches.insert(stage_batches.end(), std::make_move_iterator(split.begin()),
-                             std::make_move_iterator(split.end()));
-    }
-
-    // One actor pool: num_workers actors, each rebuilding the stage from name + config.
-    // StageSpec.slots_per_actor becomes the actor's max_concurrency: the number of batches one actor
-    // processes at the same time, which is exactly what the upstream pool's slots mean.
-    const long long slots = stage_slots_per_actor(plan, pipeline_);
-    const bool ignore_failures = stage_ignore_failures(plan, pipeline_);
-    // The retry config every actor of this stage gets at construction (ray_api/stage_actor.h):
-    // cosmos_xenna's num_setup_retries / num_run_retries / restart_workers_on_failure, resolved
-    // the same way stage_slots_per_actor and stage_ignore_failures already are.
-    const std::string retry_config_json =
-        std::string("{\"num_setup_attempts\":") +
-        std::to_string(stage_num_setup_attempts(plan, pipeline_)) +
-        ",\"num_run_attempts\":" + std::to_string(stage_num_run_attempts(plan, pipeline_)) +
-        ",\"ignore_failures\":" + (ignore_failures ? "true" : "false") +
-        ",\"reset_workers_on_failure\":" +
-        (stage_reset_workers_on_failure(plan, pipeline_) ? "true" : "false") + "}";
-    ray::RuntimeEnv runtime_env;
-    const bool has_runtime_env =
-        actor_runtime_env(env_, plan.runtime_env_json, &runtime_env);
-    // Generation suffix on the actor name: a replaced actor (see restart_slot below) must not
-    // collide with the name of the one it is killing, which Ray may not have released yet.
-    std::vector<long long> generation(static_cast<std::size_t>(plan.num_workers), 0);
-    const auto create_actor = [&](std::size_t slot) {
-        auto creator = ray::Actor(StageActor::FactoryCreate);
-        creator.SetName(plan.name + "-" + std::to_string(slot) + "-g" +
-                        std::to_string(generation[slot]))
-            .SetMaxRestarts(0);
-        if (slots > 1) {
-            creator.SetMaxConcurrency(static_cast<int>(slots));
-        }
-        // The stage's Resources are the actor options, like the upstream stage spec (cpus defaults
-        // to 1.0; GPU quantities only when the stage asks for a device).
-        creator.SetResource("CPU", plan.resources.cpus);
-        if (plan.resources.gpus > 0) {
-            creator.SetResource("GPU", plan.resources.gpus);
-        }
-        if (has_runtime_env) {
-            creator.SetRuntimeEnv(runtime_env);
-        }
-        return creator.Remote(plan.class_name, plan.config_json, retry_config_json);
-    };
-    std::vector<ray::ActorHandle<StageActor>> actors;
-    actors.reserve(static_cast<std::size_t>(plan.num_workers));
-    for (long long index = 0; index < plan.num_workers; ++index) {
-        actors.push_back(create_actor(static_cast<std::size_t>(index)));
-    }
-
-    // Round-robin assignment keeps every actor busy while the output order stays a pure function of
-    // the input order (batch i's actor is i % pool size).
-    std::vector<std::string> outputs(stage_batches.size());
-    std::vector<ray::ObjectRef<std::string>> in_flight;
-    std::vector<std::size_t> in_flight_index;
-    const std::size_t window = std::max<std::size_t>(1, options_.max_in_flight_per_stage);
-    long long failures = 0;
-    std::vector<bool> restart_needed(actors.size(), false);
-
-    const auto drain_front = [&](bool blocking) {
-        while (!in_flight.empty() && (blocking || in_flight.size() >= window)) {
-            const std::size_t index = in_flight_index.front();
-            std::string result;
-            try {
-                std::shared_ptr<std::string> value = in_flight.front().Get();
-                if (value) {
-                    result = *value;
-                }
-            } catch (const std::exception& error) {
-                result = std::string("ERR\n") + error.what();
-            }
-            in_flight.erase(in_flight.begin());
-            in_flight_index.erase(in_flight_index.begin());
-            if (has_prefix(result, "OK\n")) {
-                outputs[index] = result.substr(3);
-            } else if (has_prefix(result, "ERRRESTART\n")) {
-                // StageSpec.reset_workers_on_failure under ignore_failures: drop the batch like any
-                // other ignored failure, and flag this actor's slot for replacement
-                // (cosmos_xenna.ray_utils.actor_pool deletes the worker group on this signal).
-                ++failures;
-                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
-                          << " failed, restarting worker: " << result.substr(11) << "\n";
-                outputs[index].clear();
-                restart_needed[index % actors.size()] = true;
-            } else if (has_prefix(result, "ERR\n")) {
-                ++failures;
-                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
-                          << " failed: " << result.substr(4) << "\n";
-                if (ignore_failures) {
-                    // StageSpec.ignore_failures: the batch does not stop the pipeline. Drop it like
-                    // the upstream pool does with a failed task, rather than forwarding input the
-                    // stage already rejected.
-                    outputs[index].clear();
-                }
-            } else {
-                ++failures;
-                std::cerr << "curator-ray-api: " << plan.name << " batch " << index
-                          << " returned an unexpected result (" << result.size()
-                          << " bytes): " << result.substr(0, 200) << "\n";
-                if (ignore_failures) {
-                    outputs[index].clear();
-                }
-            }
-        }
-    };
-
-    // Replaces every actor flagged by a prior ERRRESTART result. Forces a full drain of whatever
-    // is still in flight first: round-robin assignment means another already-submitted batch can
-    // be running on the very actor being replaced, and killing it out from under that call would
-    // orphan the future. Restarts are an exceptional path (ignore_failures + a batch that still
-    // failed after its retries), so stalling the pool briefly here is an acceptable trade for not
-    // having to track in-flight tasks per actor slot.
-    const auto replace_restarted_actors = [&]() {
-        if (std::find(restart_needed.begin(), restart_needed.end(), true) == restart_needed.end()) {
-            return;
-        }
-        drain_front(true);
-        for (std::size_t slot = 0; slot < actors.size(); ++slot) {
-            if (!restart_needed[slot]) {
-                continue;
-            }
-            actors[slot].Kill();
-            ++generation[slot];
-            actors[slot] = create_actor(slot);
-            restart_needed[slot] = false;
-        }
-    };
-
-    for (std::size_t index = 0; index < stage_batches.size(); ++index) {
-        drain_front(false);
-        replace_restarted_actors();
-        auto& actor = actors[index % actors.size()];
-        in_flight.push_back(actor.Task(&StageActor::ProcessBatch).Remote(std::move(stage_batches[index])));
-        in_flight_index.push_back(index);
-    }
-    while (!in_flight.empty()) {
-        drain_front(true);
-    }
-    replace_restarted_actors();
-
-    for (auto& actor : actors) {
-        actor.Kill();
-    }
-
-    if (failures != 0 && !ignore_failures) {
-        throw std::runtime_error(plan.name + ": " + std::to_string(failures) + "/" +
-                                 std::to_string(outputs.size()) + " batches failed");
-    }
-    if (failures != 0) {
-        stats->failures = failures;
-    }
-
-    stage_batches.clear();
-    stats->batches_out = static_cast<long long>(outputs.size());
-    for (const auto& output : outputs) {
-        stats->records_out += count_jsonl_records(output);
-    }
-    return outputs;
-}
-
 // ExactDuplicates is a whole-input barrier (ExactDedupStage): deduplication needs every record of the
 // stage input at once, so the driver merges the batches in input order, removes duplicates across
 // all of them (exact_dedup_whole_input, the CLI's exact-dedup + remove-duplicates rules), and emits
@@ -447,6 +277,45 @@ std::vector<std::string> run_exact_dedup_barrier(const StagePlan& plan,
     return {text.str()};
 }
 
+namespace {
+
+// One sub-batch submitted to a stage's actor pool and not yet collected.
+struct InFlight {
+    std::size_t seq;
+    std::size_t slot;
+    ray::ObjectRef<std::string> ref;
+};
+
+// Run state of one stage. The stage receives its input as sub-batches (each input item split by
+// batch_size, numbered in arrival order), queues them in `pending` until an actor slot is free, and
+// hands its outputs to the next stage strictly in sequence order. Output order is therefore the
+// input order whatever order the actors finish in.
+struct StageRun {
+    StagePlan plan;
+    bool barrier = false;
+    StageRunStats stats;
+    long long slots = 1;
+    bool ignore_failures = false;
+    std::string retry_config_json;
+    bool has_runtime_env = false;
+    ray::RuntimeEnv runtime_env;
+    std::vector<ray::ActorHandle<StageActor>> actors;
+    std::vector<long long> generation;
+    std::vector<bool> restart_needed;
+    std::deque<std::pair<std::size_t, std::string>> pending;
+    std::deque<InFlight> in_flight;
+    std::map<std::size_t, std::string> done;
+    std::vector<std::string> barrier_input;
+    std::size_t next_seq = 0;
+    std::size_t next_emit = 0;
+    long long failures = 0;
+    bool input_closed = false;
+    bool barrier_done = false;
+    bool finished = false;
+};
+
+}  // namespace
+
 std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>& plans,
                                                    const std::vector<std::string>& batches,
                                                    std::vector<StageRunStats>* stats) {
@@ -456,36 +325,332 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     if (!initialized_) {
         throw std::logic_error("RayExecutor::run_pipeline called before init()");
     }
-    std::vector<StageRunStats> collected;
-    collected.reserve(plans.size());
+    // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
+    // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
+    // the stage before it has finished completely.
+    const bool streaming = pipeline_.execution_mode != ExecutionMode::kBatch;
     if (options_.verbose) {
-        // XennaExecutor logs the resolved execution mode before running (and applies the other
-        // knobs: per-stage slots, ignore_failures). Streaming and batch scheduling both run the
-        // stages over their whole input here, so the mode is reported, not switched on.
-        std::cerr << "curator-ray-api: execution mode "
-                  << (pipeline_.execution_mode == ExecutionMode::kBatch ? "BATCH" : "STREAMING")
-                  << " (stages run one after another)\n";
+        std::cerr << "curator-ray-api: execution mode " << (streaming ? "STREAMING" : "BATCH")
+                  << (streaming ? " (stages overlap, output kept in input order)"
+                                : " (each stage starts after the previous one finishes)")
+                  << "\n";
     }
-    std::vector<std::string> current = batches;
-    for (std::size_t index = 0; index < plans.size(); ++index) {
-        collected.push_back(StageRunStats());
-        if (plans[index].class_name == "ExactDuplicates") {
-            current = run_exact_dedup_barrier(plans[index], current, &collected.back());
-        } else {
-            current = run_stage(plans[index], current, &collected.back());
+    const std::size_t window = std::max<std::size_t>(1, options_.max_in_flight_per_stage);
+    std::vector<StageRun> runs(plans.size());
+    std::vector<std::string> final_outputs;
+
+    // Actor creation for one slot. The generation suffix keeps a replacement's name distinct from
+    // the actor it replaces, which Ray may not have released yet.
+    const auto create_actor = [&](StageRun& run, std::size_t slot) {
+        auto creator = ray::Actor(StageActor::FactoryCreate);
+        creator.SetName(run.plan.name + "-" + std::to_string(slot) + "-g" +
+                        std::to_string(run.generation[slot]))
+            .SetMaxRestarts(0);
+        if (run.slots > 1) {
+            creator.SetMaxConcurrency(static_cast<int>(run.slots));
         }
+        // The stage's Resources are the actor options, like the upstream stage spec.
+        creator.SetResource("CPU", run.plan.resources.cpus);
+        if (run.plan.resources.gpus > 0) {
+            creator.SetResource("GPU", run.plan.resources.gpus);
+        }
+        if (run.has_runtime_env) {
+            creator.SetRuntimeEnv(run.runtime_env);
+        }
+        return creator.Remote(run.plan.class_name, run.plan.config_json, run.retry_config_json);
+    };
+
+    for (std::size_t s = 0; s < plans.size(); ++s) {
+        StageRun& run = runs[s];
+        run.plan = plans[s];
+        run.stats.name = plans[s].name;
+        run.stats.num_workers = plans[s].num_workers;
+        run.barrier = plans[s].class_name == "ExactDuplicates";
+        if (run.barrier) {
+            continue;
+        }
+        if (plans[s].num_workers < 1) {
+            throw std::invalid_argument(plans[s].name + ": stage has no workers");
+        }
+        run.slots = stage_slots_per_actor(plans[s], pipeline_);
+        run.ignore_failures = stage_ignore_failures(plans[s], pipeline_);
+        // Retry knobs every actor of this stage gets at construction (ray_api/stage_actor.h).
+        run.retry_config_json =
+            std::string("{\"num_setup_attempts\":") +
+            std::to_string(stage_num_setup_attempts(plans[s], pipeline_)) +
+            ",\"num_run_attempts\":" + std::to_string(stage_num_run_attempts(plans[s], pipeline_)) +
+            ",\"ignore_failures\":" + (run.ignore_failures ? "true" : "false") +
+            ",\"reset_workers_on_failure\":" +
+            (stage_reset_workers_on_failure(plans[s], pipeline_) ? "true" : "false") + "}";
+        run.has_runtime_env = actor_runtime_env(env_, plans[s].runtime_env_json, &run.runtime_env);
+        run.generation.assign(static_cast<std::size_t>(plans[s].num_workers), 0);
+        run.restart_needed.assign(static_cast<std::size_t>(plans[s].num_workers), false);
+        for (long long index = 0; index < plans[s].num_workers; ++index) {
+            run.actors.push_back(create_actor(run, static_cast<std::size_t>(index)));
+        }
+    }
+
+    const auto kill_all = [&]() {
+        for (StageRun& run : runs) {
+            for (auto& actor : run.actors) {
+                actor.Kill();
+            }
+        }
+    };
+
+    // An item arriving at stage s: counted as one input batch, split into sub-batches for an actor
+    // stage, or kept whole for the barrier.
+    const auto accept = [&](std::size_t s, const std::string& item) {
+        StageRun& run = runs[s];
+        run.stats.batches_in += 1;
+        run.stats.records_in += count_jsonl_records(item);
+        if (run.barrier) {
+            run.barrier_input.push_back(item);
+            return;
+        }
+        for (auto& sub : split_jsonl_batches(item, run.plan.batch_size)) {
+            run.pending.emplace_back(run.next_seq++, std::move(sub));
+        }
+    };
+
+    // One output of stage s, in sequence order: counted for the stage, then passed downstream.
+    const auto deliver = [&](std::size_t s, std::string text) {
+        StageRun& run = runs[s];
+        run.stats.batches_out += 1;
+        run.stats.records_out += count_jsonl_records(text);
+        if (s + 1 < runs.size()) {
+            accept(s + 1, text);
+        } else {
+            final_outputs.push_back(std::move(text));
+        }
+    };
+
+    // Hands over every output that is next in sequence order.
+    const auto flush = [&](std::size_t s) {
+        StageRun& run = runs[s];
+        while (true) {
+            const auto it = run.done.find(run.next_emit);
+            if (it == run.done.end()) {
+                break;
+            }
+            std::string text = std::move(it->second);
+            run.done.erase(it);
+            ++run.next_emit;
+            deliver(s, std::move(text));
+        }
+    };
+
+    // Collects one finished sub-batch. A failed sub-batch contributes an empty output, as before.
+    const auto resolve = [&](std::size_t s, InFlight& item) {
+        StageRun& run = runs[s];
+        std::string result;
+        try {
+            std::shared_ptr<std::string> value = item.ref.Get();
+            if (value) {
+                result = *value;
+            }
+        } catch (const std::exception& error) {
+            result = std::string("ERR\n") + error.what();
+        }
+        std::string text;
+        if (has_prefix(result, "OK\n")) {
+            text = result.substr(3);
+        } else if (has_prefix(result, "ERRRESTART\n")) {
+            // StageSpec.reset_workers_on_failure under ignore_failures: drop the batch like any other
+            // ignored failure and flag this actor's slot for replacement (cosmos_xenna's actor pool
+            // deletes the worker group on this signal).
+            ++run.failures;
+            std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
+                      << " failed, restarting worker: " << result.substr(11) << "\n";
+            run.restart_needed[item.slot] = true;
+        } else if (has_prefix(result, "ERR\n")) {
+            ++run.failures;
+            std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
+                      << " failed: " << result.substr(4) << "\n";
+        } else {
+            ++run.failures;
+            std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
+                      << " returned an unexpected result (" << result.size()
+                      << " bytes): " << result.substr(0, 200) << "\n";
+        }
+        run.done[item.seq] = std::move(text);
+    };
+
+    // Waits for every sub-batch of stage s, then replaces the actors flagged by ERRRESTART. Only this
+    // stage is drained: other stages keep running. Round-robin assignment means another submitted
+    // batch may be running on the actor being replaced, so the stage is drained first.
+    const auto drain = [&](std::size_t s) {
+        StageRun& run = runs[s];
+        while (!run.in_flight.empty()) {
+            InFlight item = std::move(run.in_flight.front());
+            run.in_flight.pop_front();
+            resolve(s, item);
+        }
+        for (std::size_t slot = 0; slot < run.actors.size(); ++slot) {
+            if (!run.restart_needed[slot]) {
+                continue;
+            }
+            run.actors[slot].Kill();
+            ++run.generation[slot];
+            run.actors[slot] = create_actor(run, slot);
+            run.restart_needed[slot] = false;
+        }
+    };
+
+    // Submits queued sub-batches of stage s while its window has room.
+    const auto submit_ready = [&](std::size_t s) {
+        StageRun& run = runs[s];
+        if (run.barrier || (!streaming && !run.input_closed)) {
+            return false;
+        }
+        bool submitted = false;
+        while (!run.pending.empty() && run.in_flight.size() < window) {
+            if (std::find(run.restart_needed.begin(), run.restart_needed.end(), true) !=
+                run.restart_needed.end()) {
+                drain(s);
+            }
+            std::pair<std::size_t, std::string> item = std::move(run.pending.front());
+            run.pending.pop_front();
+            const std::size_t slot = item.first % run.actors.size();
+            run.in_flight.push_back(InFlight{
+                item.first, slot,
+                run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(item.second))});
+            submitted = true;
+        }
+        return submitted;
+    };
+
+    // The barrier runs once its whole input has arrived (exact_dedup_whole_input, driver side).
+    const auto run_barrier = [&](std::size_t s) {
+        StageRun& run = runs[s];
+        run.barrier_done = true;
+        StageRunStats scratch;
+        const std::vector<std::string> out =
+            run_exact_dedup_barrier(run.plan, run.barrier_input, &scratch);
+        run.barrier_input.clear();
+        deliver(s, out.front());
+    };
+
+    const auto finish_stage = [&](std::size_t s) {
+        runs[s].finished = true;
+        if (s + 1 < runs.size()) {
+            runs[s + 1].input_closed = true;
+        }
+    };
+
+    // Blocks until at least one in-flight sub-batch of any stage is ready, then collects those.
+    const auto wait_for_any = [&]() {
+        std::vector<ray::ObjectRef<std::string>> refs;
+        for (const StageRun& run : runs) {
+            for (const InFlight& item : run.in_flight) {
+                refs.push_back(item.ref);
+            }
+        }
+        if (refs.empty()) {
+            return;
+        }
+        const auto ready = ray::Wait(refs, 1, 1000).ready;
+        std::set<std::string> ready_ids;
+        for (const auto& ref : ready) {
+            ready_ids.insert(ref.ID());
+        }
+        if (ready_ids.empty()) {
+            return;
+        }
+        for (std::size_t s = 0; s < runs.size(); ++s) {
+            StageRun& run = runs[s];
+            std::deque<InFlight> remaining;
+            while (!run.in_flight.empty()) {
+                InFlight item = std::move(run.in_flight.front());
+                run.in_flight.pop_front();
+                if (ready_ids.count(item.ref.ID()) > 0) {
+                    resolve(s, item);
+                } else {
+                    remaining.push_back(std::move(item));
+                }
+            }
+            run.in_flight.swap(remaining);
+        }
+    };
+
+    try {
+        for (const auto& batch : batches) {
+            accept(0, batch);
+        }
+        runs[0].input_closed = true;
+        while (true) {
+            bool all_finished = true;
+            bool changed = false;
+            for (std::size_t s = 0; s < runs.size(); ++s) {
+                StageRun& run = runs[s];
+                if (run.finished) {
+                    continue;
+                }
+                all_finished = false;
+                if (run.barrier) {
+                    if (run.input_closed && !run.barrier_done) {
+                        run_barrier(s);
+                        changed = true;
+                    }
+                } else {
+                    changed = submit_ready(s) || changed;
+                }
+                flush(s);
+                if (run.input_closed && run.pending.empty() && run.in_flight.empty() &&
+                    run.done.empty() && (!run.barrier || run.barrier_done)) {
+                    finish_stage(s);
+                    changed = true;
+                }
+            }
+            if (all_finished) {
+                break;
+            }
+            bool any_in_flight = false;
+            for (const StageRun& run : runs) {
+                any_in_flight = any_in_flight || !run.in_flight.empty();
+            }
+            if (any_in_flight) {
+                wait_for_any();
+            } else if (!changed) {
+                throw std::logic_error("pipeline stalled: no work in flight and no stage can advance");
+            }
+        }
+    } catch (...) {
+        kill_all();
+        throw;
+    }
+    kill_all();
+
+    for (const StageRun& run : runs) {
+        if (run.failures != 0 && !run.ignore_failures) {
+            throw std::runtime_error(run.plan.name + ": " + std::to_string(run.failures) + "/" +
+                                     std::to_string(run.next_seq) + " batches failed");
+        }
+    }
+    std::vector<StageRunStats> collected;
+    collected.reserve(runs.size());
+    for (std::size_t s = 0; s < runs.size(); ++s) {
+        StageRun& run = runs[s];
+        if (run.failures != 0) {
+            run.stats.failures = run.failures;
+        }
+        collected.push_back(run.stats);
         if (options_.verbose) {
-            const StageRunStats& done = collected.back();
-            std::cerr << "curator-ray-api: stage " << index << " " << done.name << " ("
-                      << done.num_workers << " workers) " << done.batches_in << " -> "
-                      << done.batches_out << " batches, " << done.records_in << " -> "
-                      << done.records_out << " records\n";
+            const StageRunStats& done = run.stats;
+            std::cerr << "curator-ray-api: stage " << s << " " << done.name << " (";
+            if (run.barrier) {
+                std::cerr << "driver barrier";
+            } else {
+                std::cerr << done.num_workers << " workers";
+            }
+            std::cerr << ") " << done.batches_in << " -> " << done.batches_out << " batches, "
+                      << done.records_in << " -> " << done.records_out << " records\n";
         }
     }
     if (stats != nullptr) {
         *stats = std::move(collected);
     }
-    return current;
+    return final_outputs;
 }
 
 }  // namespace curator

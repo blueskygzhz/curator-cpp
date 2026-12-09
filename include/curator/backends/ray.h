@@ -45,8 +45,8 @@ struct RayExecutorOptions {
     std::size_t max_in_flight_per_stage = 8;
     // XennaExecutor config keys (see read_pipeline_options). Absent in the merged executor config
     // means the upstream defaults; when an executor config is supplied, its keys are read from it.
-    // execution_mode is reported only: this driver runs every stage as a barrier over its input
-    // (Xenna's BATCH mode), and the streaming scheduler is not part of libray_api.
+    // execution_mode selects the scheduler: STREAMING (default) lets stages overlap, BATCH (Xenna's
+    // batch mode) starts a stage only after the previous one has finished.
     PipelineOptions pipeline;
     // True when the merged executor config carried at least one pipeline key, so `pipeline` holds
     // config values rather than the defaults.
@@ -76,12 +76,11 @@ public:
     // code_search_path is where Ray workers find libcurator-ray-worker.so.
     void init(const std::string& code_search_path);
 
-    // Runs the pipeline stage by stage over `batches` (each one JSONL text; the driver makes one
-    // batch per file partition, matching FilePartitioningStage / JsonlReaderStage batching). Each
-    // stage's actors process the batches assigned to them and the results become the next stage's
-    // input, so stages chain without materialising anything on disk. Returns the final stage's
-    // batches as JSONL strings, in input order. Throws std::runtime_error if any batch failed,
-    // after reporting all of them.
+    // Runs the pipeline over `batches` (each one JSONL text; the driver makes one batch per file
+    // partition, matching FilePartitioningStage / JsonlReaderStage batching). Every stage has its own
+    // actor pool; outputs flow to the next stage as they finish (STREAMING) or after the previous
+    // stage completes (BATCH). Returns the final stage's batches as JSONL strings, in input order.
+    // Throws std::runtime_error if a stage failed a batch without ignore_failures, after the run.
     std::vector<std::string> run_pipeline(const std::vector<StagePlan>& plans,
                                           const std::vector<std::string>& batches,
                                           std::vector<StageRunStats>* stats = nullptr);
@@ -90,10 +89,6 @@ public:
     const std::vector<std::pair<std::string, std::string>>& env() const { return env_; }
 
 private:
-    // Runs one stage's actor pool over `batches`, returning the batches it produced in input order.
-    std::vector<std::string> run_stage(const StagePlan& plan, const std::vector<std::string>& batches,
-                                       StageRunStats* stats);
-
     // Resolved pipeline knobs (options_.pipeline, or the Xenna defaults when no executor config
     // supplied them).
     const PipelineOptions& pipeline_options() const { return pipeline_; }
