@@ -129,6 +129,10 @@ if(BUILD_TESTING)
     add_executable(curator-cosmos-xenna-approx-tests tests/cosmos_xenna_approx_test.cc)
     target_link_libraries(curator-cosmos-xenna-approx-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_approx COMMAND curator-cosmos-xenna-approx-tests)
+    add_executable(curator-cosmos-xenna-fixed-tests tests/cosmos_xenna_fixed_test.cc)
+    target_link_libraries(curator-cosmos-xenna-fixed-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_fixed COMMAND curator-cosmos-xenna-fixed-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixed_point_oracle.txt")
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"

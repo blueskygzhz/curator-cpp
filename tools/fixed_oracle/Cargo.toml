@@ -1,0 +1,11 @@
+[package]
+name = "fixed_oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fixed = "=1.29.0"
+
+[profile.release]
+debug-assertions = false
+overflow-checks = false
