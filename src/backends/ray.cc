@@ -9,7 +9,6 @@
 
 #include "curator/backends/utils.h"
 #include "curator/stages/builtin_stages.h"
-#include "curator/stages/deduplication/exact_dedup.h"
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/registry.h"
 #include "curator/stages/text/io/jsonl.h"
@@ -252,18 +251,21 @@ void RayExecutor::init(const std::string& code_search_path) {
     initialized_ = true;
 }
 
-// ExactDuplicates is a whole-input barrier (ExactDedupStage): deduplication needs every record of the
-// stage input at once, so the driver merges the batches in input order, removes duplicates across
-// all of them (exact_dedup_whole_input, the CLI's exact-dedup + remove-duplicates rules), and emits
-// one batch. No actor pool is started for this stage, so its num_workers/batch_size do not apply.
-std::vector<std::string> run_exact_dedup_barrier(const StagePlan& plan,
-                                                 const std::vector<std::string>& batches,
-                                                 StageRunStats* stats) {
+// A barrier stage (StagePlan::barrier, ProcessingStage::is_barrier) needs its whole input at once. The
+// driver merges the upstream batches in input order, runs the stage's process_data once on the merged
+// batch, and emits one batch. Empty upstream batches are skipped: a per-row stage that dropped every
+// record of its input emits an empty output, which carries no records and no columns. No actor pool is
+// started for a barrier, so its num_workers/batch_size do not apply.
+std::vector<std::string> run_barrier(const StagePlan& plan, const std::vector<std::string>& batches,
+                                     StageRunStats* stats) {
     stats->name = plan.name;
     stats->batches_in = static_cast<long long>(batches.size());
     DocumentBatch merged;
     for (const auto& batch : batches) {
         stats->records_in += count_jsonl_records(batch);
+        if (count_jsonl_records(batch) == 0) {
+            continue;
+        }
         std::istringstream input(batch);
         DocumentBatch parsed = read_jsonl(input);
         for (auto& record : parsed.records) {
@@ -276,14 +278,9 @@ std::vector<std::string> run_exact_dedup_barrier(const StagePlan& plan,
         }
     }
     const std::shared_ptr<ProcessingStage> stage = build_stage(plan.class_name, plan.config_json);
-    const auto dedup = std::dynamic_pointer_cast<ExactDedupStage>(stage);
-    if (!dedup) {
-        throw std::logic_error(plan.name + ": ExactDuplicates barrier got a different stage class");
-    }
-    const DocumentBatch deduplicated =
-        exact_dedup_whole_input(std::move(merged), dedup->text_field(), dedup->normalize_text());
+    const DocumentBatch out = stage->process_data(std::move(merged));
     std::ostringstream text;
-    write_jsonl(deduplicated, text);
+    write_jsonl(out, text);
     stats->batches_out = 1;
     stats->records_out = count_jsonl_records(text.str());
     return {text.str()};
@@ -356,7 +353,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     auto last_progress = run_start;
     const auto stall_timeout = std::chrono::duration<double>(options_.stall_timeout_s);
     for (const StagePlan& plan : plans) {
-        if (plan.class_name != "ExactDuplicates" && plan.resources.gpus > 0 && options_.cluster_gpus <= 0) {
+        if (!plan.barrier && plan.resources.gpus > 0 && options_.cluster_gpus <= 0) {
             throw std::invalid_argument(plan.name + " requests " + py_float_repr(plan.resources.gpus) +
                                         " GPUs per worker but --cluster-gpus is not set; declare the GPUs "
                                         "the cluster offers so placement can be checked before the run");
@@ -364,7 +361,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     }
     if (options_.cluster_cpus > 0 || options_.cluster_gpus > 0) {
         for (const StagePlan& plan : plans) {
-            if (plan.class_name == "ExactDuplicates") {
+            if (plan.barrier) {
                 continue;
             }
             const double need = static_cast<double>(plan.num_workers) * plan.resources.cpus;
@@ -420,7 +417,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         run.plan = plans[s];
         run.stats.name = plans[s].name;
         run.stats.num_workers = plans[s].num_workers;
-        run.barrier = plans[s].class_name == "ExactDuplicates";
+        run.barrier = plans[s].barrier;
         if (run.barrier) {
             continue;
         }
@@ -643,13 +640,12 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         return submitted;
     };
 
-    // The barrier runs once its whole input has arrived (exact_dedup_whole_input, driver side).
-    const auto run_barrier = [&](std::size_t s) {
+    // The barrier runs once its whole input has arrived (run_barrier, driver side).
+    const auto execute_barrier = [&](std::size_t s) {
         StageRun& run = runs[s];
         run.barrier_done = true;
         StageRunStats scratch;
-        const std::vector<std::string> out =
-            run_exact_dedup_barrier(run.plan, run.barrier_input, &scratch);
+        const std::vector<std::string> out = run_barrier(run.plan, run.barrier_input, &scratch);
         run.barrier_input.clear();
         deliver(s, out.front());
     };
@@ -737,7 +733,7 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                 all_finished = false;
                 if (run.barrier) {
                     if (run.input_closed && !run.barrier_done) {
-                        run_barrier(s);
+                        execute_barrier(s);
                         changed = true;
                     }
                 } else {

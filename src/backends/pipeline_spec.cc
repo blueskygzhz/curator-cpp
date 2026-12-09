@@ -195,6 +195,7 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
         plan.name = spec.name;
         plan.class_name = spec.class_name;
         plan.config_json = spec.config_json;
+        plan.barrier = stage->is_barrier();
         plan.batch_size = (stage->has_batch_size() && stage->batch_size() > 0) ? stage->batch_size() : 1;
         if (sizing.has_num_workers) {
             if (sizing.num_workers < 1) {

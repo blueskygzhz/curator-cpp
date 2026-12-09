@@ -75,6 +75,9 @@ struct StagePlan {
     std::string name;
     std::string class_name;
     std::string config_json;
+    // ProcessingStage::is_barrier(): the stage needs its whole input in one batch, so the executor
+    // merges every upstream output and runs it once. Barrier stages start no actor pool.
+    bool barrier = false;
     // Batches of this many records are handed to the stage (1 when it declares none).
     long long batch_size = 1;
     // Number of actors in this stage's pool: num_workers() when set, num_workers_per_node() times

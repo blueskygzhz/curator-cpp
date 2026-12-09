@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
             for (std::size_t index = 0; index < plans.size(); ++index) {
                 std::cerr << "curator-ray-api: stage " << index << " " << plans[index].name << " ("
                           << plans[index].class_name << ") ";
-                if (plans[index].class_name == "ExactDuplicates") {
+                if (plans[index].barrier) {
                     // Whole-input barrier on the driver: no actor pool, so no worker count applies.
                     std::cerr << "driver barrier";
                 } else {
