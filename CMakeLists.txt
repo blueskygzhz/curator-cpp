@@ -61,6 +61,7 @@ add_library(curator STATIC
     src/tasks/ocr.cc
     src/third_party/cosmos_xenna/pipelines/private/resources.cc
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
+    src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
     src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc
     src/third_party/cosmos_xenna/scheduling/data_structures.cc
@@ -165,6 +166,10 @@ if(BUILD_TESTING)
     add_executable(curator-cosmos-xenna-autoscaling-tests tests/cosmos_xenna_autoscaling_test.cc)
     target_link_libraries(curator-cosmos-xenna-autoscaling-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_autoscaling COMMAND curator-cosmos-xenna-autoscaling-tests)
+    add_executable(curator-cosmos-xenna-queue-tests tests/cosmos_xenna_queue_test.cc)
+    target_link_libraries(curator-cosmos-xenna-queue-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_queue COMMAND curator-cosmos-xenna-queue-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_queue_fixture.txt")
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
