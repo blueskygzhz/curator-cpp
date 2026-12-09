@@ -10,6 +10,8 @@
 #include "curator/stages/text/filters/factory.h"
 #include "curator/stages/text/filters/score_filter.h"
 #include "curator/stages/text/io/jsonl.h"
+#include "curator/stages/text/modifiers/modify_spec.h"
+#include "curator/stages/text/modules.h"
 #include "curator/tasks/document.h"
 
 #include <functional>
@@ -49,7 +51,8 @@ std::string serialise(const curator::DocumentBatch& batch) {
 
 void check_registered_names() {
     const std::vector<std::string> names = curator::registered_stage_names();
-    const std::vector<std::string> expected = {"ExactDuplicates", "ScoreFilter", "TextLengthFilter"};
+    const std::vector<std::string> expected = {"DocumentJoiner", "DocumentSplitter", "ExactDuplicates",
+                                               "Modify", "ScoreFilter", "TextLengthFilter"};
     check(names == expected, "registered names must be sorted and complete");
 }
 
@@ -325,11 +328,220 @@ void check_pipeline_stage_spec() {
           "stage_spec must be an object");
 }
 
+// Documents for the splitter/joiner checks: one document per id, with a multi-segment text, a single
+// segment and a text that ends in the separator (which splits into a trailing empty segment).
+std::string documents_jsonl() {
+    return "{\"id\":1,\"text\":\"alpha\\n\\nbeta\\n\\ngamma\",\"source\":\"a\"}\n"
+           "{\"id\":2,\"text\":\"single\",\"source\":\"b\"}\n"
+           "{\"id\":3,\"text\":\"x\\n\\n\",\"source\":\"c\"}\n";
+}
+
+void check_document_splitter() {
+    std::shared_ptr<curator::ProcessingStage> stage =
+        curator::build_stage("DocumentSplitter", "{\"separator\": \"\\n\\n\"}");
+    check(stage->class_name() == "DocumentSplitter" && !stage->is_barrier(),
+          "DocumentSplitter must be a per-row, non-barrier stage");
+
+    // The same split the module function performs on the same batch.
+    const curator::DocumentBatch input = parse(documents_jsonl());
+    curator::DocumentSplitter direct;
+    direct.separator = "\n\n";
+    const curator::DocumentBatch direct_out = direct.process(input, input.columns);
+    check(direct_out.records.size() == 6, "three, one and two segments must give six rows");
+    check(serialise(stage->process_data(parse(documents_jsonl()))) == serialise(direct_out),
+          "rebuilt DocumentSplitter must equal a direct DocumentSplitter");
+
+    check(throws_invalid_argument([] { curator::build_stage("DocumentSplitter", "{}"); }),
+          "DocumentSplitter needs a separator");
+    check(throws_invalid_argument([] {
+              curator::build_stage("DocumentSplitter", "{\"separator\": \"\\n\", \"bogus\": 1}");
+          }),
+          "unknown DocumentSplitter config keys must be rejected");
+}
+
+void check_document_joiner() {
+    std::shared_ptr<curator::ProcessingStage> joiner = curator::build_stage(
+        "DocumentJoiner", "{\"separator\": \"\\n\\n\", \"document_id_field\": \"id\"}");
+    check(joiner->class_name() == "DocumentJoiner" && joiner->is_barrier(),
+          "DocumentJoiner must declare itself a barrier");
+
+    // Joining the splitter's output must equal the direct DocumentJoiner on the same rows.
+    std::shared_ptr<curator::ProcessingStage> splitter =
+        curator::build_stage("DocumentSplitter", "{\"separator\": \"\\n\\n\"}");
+    const curator::DocumentBatch split_rows = splitter->process_data(parse(documents_jsonl()));
+    curator::DocumentJoiner direct;
+    direct.separator = "\n\n";
+    direct.document_id_field = "id";
+    check(serialise(joiner->process_data(split_rows)) ==
+              serialise(direct.process(split_rows, split_rows.columns)),
+          "rebuilt DocumentJoiner must equal a direct DocumentJoiner");
+
+    // Round trip: split then join restores the original documents.
+    check(serialise(joiner->process_data(splitter->process_data(parse(documents_jsonl())))) ==
+              serialise(parse(documents_jsonl())),
+          "DocumentSplitter followed by DocumentJoiner must restore the documents");
+
+    // max_length path: rows of document 1 (length 2 each, separator length 2) do not fit together
+    // under max_length 5, so the accumulator commits them as two rows.
+    const std::string sized =
+        "{\"id\":1,\"segment_id\":0,\"text\":\"aa\",\"n\":2}\n"
+        "{\"id\":1,\"segment_id\":1,\"text\":\"bb\",\"n\":2}\n";
+    std::shared_ptr<curator::ProcessingStage> sized_joiner = curator::build_stage(
+        "DocumentJoiner",
+        "{\"separator\": \"\\n\\n\", \"document_id_field\": \"id\", \"max_length\": 5, \"length_field\": \"n\"}");
+    curator::DocumentJoiner sized_direct;
+    sized_direct.separator = "\n\n";
+    sized_direct.document_id_field = "id";
+    sized_direct.has_max_length = true;
+    sized_direct.max_length = 5;
+    sized_direct.has_length_field = true;
+    sized_direct.length_field = "n";
+    const curator::DocumentBatch sized_input = parse(sized);
+    const curator::DocumentBatch sized_out = sized_direct.process(sized_input, sized_input.columns);
+    check(sized_out.records.size() == 2, "max_length must commit the two rows separately");
+    check(serialise(sized_joiner->process_data(parse(sized))) == serialise(sized_out),
+          "rebuilt DocumentJoiner with max_length must equal a direct DocumentJoiner");
+
+    check(throws_invalid_argument([] { curator::build_stage("DocumentJoiner", "{\"max_length\": 5}"); }),
+          "max_length without length_field must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("DocumentJoiner", "{\"length_field\": \"n\"}");
+          }),
+          "length_field without max_length must be rejected");
+    check(throws_invalid_argument([] { curator::build_stage("DocumentJoiner", "{\"bogus\": 1}"); }),
+          "unknown DocumentJoiner config keys must be rejected");
+}
+
+curator::ModifySpec named_modifier(const std::string& name) {
+    curator::ModifySpec spec;
+    spec.name = name;
+    return spec;
+}
+
+// The modify CLI's chain applied through the module functions: the first modifier reads text_field,
+// every modifier writes the result field (modify_main).
+curator::DocumentBatch run_modify_directly(curator::DocumentBatch batch,
+                                           const std::vector<curator::ModifySpec>& specs,
+                                           const std::string& text_field,
+                                           const std::string& result_field) {
+    const std::string target = result_field.empty() ? text_field : result_field;
+    std::string input = text_field;
+    for (const auto& spec : specs) {
+        batch = curator::make_modifier(spec)->modify_batch(std::move(batch), input, target);
+        input = target;
+    }
+    return batch;
+}
+
+void check_modify() {
+    const std::string input =
+        "{\"text\":\"Visit https://example.com now\\n\\n\\\"Quoted\\\" line\",\"id\":1}\n"
+        "{\"text\":\"plain text\\nwith newline\",\"id\":2}\n";
+
+    // A chain of three in-place modifiers.
+    std::shared_ptr<curator::ProcessingStage> chain = curator::build_stage(
+        "Modify",
+        "{\"modifiers\": [{\"name\": \"url-remover\"}, {\"name\": \"quotation-remover\"},"
+        " {\"name\": \"newline-normalizer\"}]}");
+    check(chain->class_name() == "Modify" && !chain->is_barrier(), "Modify must be a per-row stage");
+    check(serialise(chain->process_data(parse(input))) ==
+              serialise(run_modify_directly(parse(input),
+                                            {named_modifier("url-remover"),
+                                             named_modifier("quotation-remover"),
+                                             named_modifier("newline-normalizer")},
+                                            "text", "")),
+          "a Modify chain must equal the modify CLI's chain on the same records");
+
+    // result_field writes the modified text to a new column and leaves the input text alone.
+    std::shared_ptr<curator::ProcessingStage> to_field = curator::build_stage(
+        "Modify", "{\"modifiers\": [{\"name\": \"url-remover\"}], \"result_field\": \"clean\"}");
+    const std::string to_field_out = serialise(to_field->process_data(parse(input)));
+    check(to_field_out == serialise(run_modify_directly(parse(input), {named_modifier("url-remover")},
+                                                        "text", "clean")),
+          "result_field must equal the CLI's --result-field output");
+    check(to_field_out.find("\"clean\"") != std::string::npos, "result_field must add the column");
+
+    // result_field equal to text_field means in place, as in modify_main.
+    std::shared_ptr<curator::ProcessingStage> same_field = curator::build_stage(
+        "Modify", "{\"modifiers\": [{\"name\": \"url-remover\"}], \"text_field\": \"text\","
+                  " \"result_field\": \"text\"}");
+    check(serialise(same_field->process_data(parse(input))) ==
+              serialise(run_modify_directly(parse(input), {named_modifier("url-remover")}, "text", "")),
+          "result_field equal to text_field must update in place");
+
+    // Slicer options carry through: left by text, right by index, exclusive right, no strip.
+    std::shared_ptr<curator::ProcessingStage> slicer = curator::build_stage(
+        "Modify", "{\"modifiers\": [{\"name\": \"slicer\", \"left_text\": \"Visit\", \"right_index\": 12,"
+                  " \"include_right\": false, \"strip\": false}]}");
+    curator::ModifySpec slice_spec;
+    slice_spec.name = "slicer";
+    slice_spec.left_text = true;
+    slice_spec.left_string = "Visit";
+    slice_spec.right_index = true;
+    slice_spec.right_value = 12;
+    slice_spec.include_right = false;
+    slice_spec.strip = false;
+    slice_spec.slicer_option = true;
+    check(serialise(slicer->process_data(parse(input))) ==
+              serialise(run_modify_directly(parse(input), {slice_spec}, "text", "")),
+          "slicer options must equal the CLI's slicer");
+
+    std::shared_ptr<curator::ProcessingStage> labelled = curator::build_stage(
+        "Modify", "{\"modifiers\": [{\"name\": \"fasttext-label\", \"label\": \"__label__en\"}]}");
+    curator::ModifySpec label_spec;
+    label_spec.name = "fasttext-label";
+    label_spec.label = "__label__en";
+    label_spec.label_set = true;
+    check(serialise(labelled->process_data(parse(input))) ==
+              serialise(run_modify_directly(parse(input), {label_spec}, "text", "")),
+          "fasttext-label must equal the CLI's fasttext-label");
+
+    check(throws_invalid_argument([] { curator::build_stage("Modify", "{}"); }),
+          "Modify needs a modifiers list");
+    check(throws_invalid_argument([] { curator::build_stage("Modify", "{\"modifiers\": []}"); }),
+          "an empty modifiers list must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [\"url-remover\"]}");
+          }),
+          "modifier entries must be objects");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"nope\"}]}");
+          }),
+          "an unknown modifier name must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"url-remover\", \"strip\": true}]}");
+          }),
+          "slicer options on a non-slicer modifier must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"url-remover\", \"pattern\": [\"a\"]}]}");
+          }),
+          "pattern on a non-line-remover modifier must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"fasttext-label\"}]}");
+          }),
+          "fasttext-label must require a label");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"url-remover\", \"bogus\": 1}]}");
+          }),
+          "unknown modifier keys must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"url-remover\"}], \"bogus\": 1}");
+          }),
+          "unknown Modify config keys must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Modify", "{\"modifiers\": [{\"name\": \"url-remover\"}], \"text_field\": \"\"}");
+          }),
+          "an empty text_field must be rejected");
+}
+
 }  // namespace
 
 int main() {
     try {
         check_registered_names();
+        check_document_splitter();
+        check_document_joiner();
+        check_modify();
         check_unknown_stage();
         check_score_filter_matches_direct_construction();
         check_score_filter_preset();

@@ -50,8 +50,10 @@ add_library(curator STATIC
     src/stages/text/modifiers/c4.cc
     src/stages/text/modifiers/fasttext_label.cc
     src/stages/text/modifiers/modifier.cc
+    src/stages/text/modifiers/modify_spec.cc
     src/stages/text/modifiers/string.cc
     src/stages/text/modules.cc
+    src/stages/text/modules_stages.cc
     src/stages/text/text_utils.cc
     src/tasks/file_group.cc
     src/tasks/interleaved.cc

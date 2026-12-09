@@ -3,8 +3,7 @@
 #include "curator/backends/utils.h"
 #include "curator/stages/text/filters/factory.h"
 #include "curator/stages/text/filters/score_filter.h"
-#include "curator/stages/text/modifiers/c4.h"
-#include "curator/stages/text/modifiers/fasttext_label.h"
+#include "curator/stages/text/modifiers/modify_spec.h"
 #include "curator/stages/text/modifiers/string.h"
 #include "curator/stages/text/io/jsonl.h"
 
@@ -443,91 +442,8 @@ int remove_duplicates_main(int argc, char** argv) {
     return 0;
 }
 
-struct ModifySpec {
-    std::string name;
-    std::vector<std::string> patterns;
-    bool left_index = false, left_text = false, right_index = false, right_text = false;
-    long long left_value = 0, right_value = 0;
-    std::string left_string, right_string;
-    std::string label;
-    bool include_left = true, include_right = true, strip = true;
-    bool slicer_option = false;
-    bool label_set = false;
-};
-
-std::shared_ptr<curator::DocumentModifier> make_modifier(const ModifySpec& spec) {
-    if (spec.label_set && spec.name != "fasttext-label") {
-        throw std::invalid_argument("--label requires fasttext-label");
-    }
-    if (spec.name == "fasttext-label") {
-        if (!spec.label_set) {
-            throw std::invalid_argument("fasttext-label requires --label");
-        }
-        if (!spec.patterns.empty()) {
-            throw std::invalid_argument("fasttext-label does not accept --pattern");
-        }
-        return std::make_shared<curator::FastTextLabelModifier>(spec.label);
-    }
-    if (spec.name == "unicode-reformatter") {
-        throw std::invalid_argument(
-            "unicode-reformatter requires the upstream ftfy dependency and is not available in the C++ port");
-    }
-    if (spec.name == "slicer") {
-        if (!spec.patterns.empty()) {
-            throw std::invalid_argument("slicer does not accept --pattern");
-        }
-        if (spec.left_index && spec.left_text) {
-            throw std::invalid_argument("slicer accepts only one of --left-index and --left-text");
-        }
-        if (spec.right_index && spec.right_text) {
-            throw std::invalid_argument("slicer accepts only one of --right-index and --right-text");
-        }
-        curator::SlicerBound left;
-        if (spec.left_index) {
-            left = curator::SlicerBound(curator::SlicerBound::Kind::Index, spec.left_value, "");
-        } else if (spec.left_text) {
-            left = curator::SlicerBound(curator::SlicerBound::Kind::Text, 0, spec.left_string);
-        }
-        curator::SlicerBound right;
-        if (spec.right_index) {
-            right = curator::SlicerBound(curator::SlicerBound::Kind::Index, spec.right_value, "");
-        } else if (spec.right_text) {
-            right = curator::SlicerBound(curator::SlicerBound::Kind::Text, 0, spec.right_string);
-        }
-        return std::make_shared<curator::Slicer>(left, right, spec.include_left, spec.include_right, spec.strip);
-    }
-    if (spec.slicer_option) {
-        throw std::invalid_argument(spec.name + " does not accept slicer options");
-    }
-    if (spec.name == "line-remover") {
-        return std::make_shared<curator::LineRemover>(spec.patterns);
-    }
-    if (!spec.patterns.empty()) {
-        throw std::invalid_argument(spec.name + " does not accept --pattern");
-    }
-    if (spec.name == "quotation-remover") {
-        return std::make_shared<curator::QuotationRemover>();
-    }
-    if (spec.name == "url-remover") {
-        return std::make_shared<curator::UrlRemover>();
-    }
-    if (spec.name == "markdown-remover") {
-        return std::make_shared<curator::MarkdownRemover>();
-    }
-    if (spec.name == "newline-normalizer") {
-        return std::make_shared<curator::NewlineNormalizerModifier>();
-    }
-    if (spec.name == "boilerplate-string") {
-        return std::make_shared<curator::BoilerPlateStringModifier>();
-    }
-    if (spec.name != "slicer") {
-        throw std::invalid_argument("unknown modifier: " + spec.name);
-    }
-    throw std::logic_error("unreachable modifier branch");
-}
-
 int modify_main(int argc, char** argv) {
-    std::vector<ModifySpec> specs(1);
+    std::vector<curator::ModifySpec> specs(1);
     std::string text_field = "text", result_field;
     std::vector<std::string> paths, input_fields, output_fields;
     bool force_ascii = false;
@@ -613,7 +529,7 @@ int modify_main(int argc, char** argv) {
             if (spec.name.empty()) {
                 throw std::invalid_argument("--modifier is required");
             }
-            modifiers.push_back(make_modifier(spec));
+            modifiers.push_back(curator::make_modifier(spec));
         }
         if (text_field.empty()) {
             throw std::invalid_argument("--text-field must not be empty");

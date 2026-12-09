@@ -3,6 +3,7 @@
 #include "curator/stages/registry.h"
 
 #include "curator/stages/builtin_stages.h"
+#include "curator/stages/text/modules_stages.h"
 
 #include <algorithm>
 #include <map>
@@ -26,6 +27,15 @@ void ensure_builtins_registered() {
         });
         register_stage("ExactDuplicates", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
             return std::make_shared<ExactDedupStage>(config);
+        });
+        register_stage("DocumentSplitter", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<DocumentSplitterStage>(config);
+        });
+        register_stage("DocumentJoiner", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<DocumentJoinerStage>(config);
+        });
+        register_stage("Modify", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<ModifyStage>(config);
         });
         return true;
     }();
