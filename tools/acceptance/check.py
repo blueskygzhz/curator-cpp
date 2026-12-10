@@ -198,15 +198,27 @@ def cluster_modify():
     return cluster_compare("modify")
 
 
-@gate("cluster.recovery", "loop path recovers a stage actor killed mid-file; output stays exact", optional="cluster")
-def cluster_recovery():
-    host = os.environ.get("CURATOR_CLUSTER")
-    if not host:
-        return "FAIL", "set --cluster HOST:PORT"
-    code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
-                     str(RAYAPI / "curator-ray-api"), host], timeout=1500)
-    summary = [l for l in out.splitlines() if l.startswith("killed=")]
-    return ("PASS", summary[-1] if summary else "") if code == 0 else ("FAIL", out[-300:])
+def actor_death_gate(policy):
+    """A stage actor is SIGKILLed mid-file on the default (loop) executor; see tools/acceptance/recovery_loop.py."""
+    def check():
+        host = os.environ.get("CURATOR_CLUSTER")
+        if not host:
+            return "FAIL", "set --cluster HOST:PORT"
+        code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
+                         str(RAYAPI / "curator-ray-api"), host, "--actor-death", policy], timeout=1500)
+        summary = [l for l in out.splitlines() if l.startswith("policy=")]
+        return ("PASS", summary[-1] if summary else "") if code == 0 else ("FAIL", out[-300:])
+    return check
+
+
+GATES.append({"name": "cluster.actor_death.fail",
+              "description": "default (upstream) policy: a stage actor killed mid-call fails the run (exit != 0, no hang), "
+                             "names the stage and the actor, writes no output",
+              "fn": actor_death_gate("fail"), "optional": "cluster"})
+GATES.append({"name": "cluster.actor_death.retry",
+              "description": "non-upstream --actor-death retry: a stage actor killed mid-call is resubmitted; the run exits 0 "
+                             "and its output is byte-identical to the CLI",
+              "fn": actor_death_gate("retry"), "optional": "cluster"})
 
 
 @gate("cluster.job", "curator-ray job (C++ entrypoint, fpp=1, local and upload modes) matches the CLI per partition",

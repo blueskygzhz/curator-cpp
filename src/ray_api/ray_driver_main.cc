@@ -28,6 +28,11 @@
 // given they are read from the dashboard (--dashboard URL, default http://<host of --ray-address>:8265).
 // The loop does not place GPU stages yet; they are rejected (exit 2), and --executor pools runs them.
 //
+// Actor death (--actor-death, loop only): by default a stage actor that dies in the middle of a call fails the run
+// (exit 2, the message names the stage and the actor), as upstream cosmos-xenna does. --actor-death retry is a
+// non-upstream option: the calls the dead actor held are resubmitted to a replacement actor, and the run prints
+// "non-upstream: retry on actor death". See ActorDeathPolicy (include/curator/backends/ray.h).
+//
 // Serving (--execution-mode serving, or "execution_mode": "serving" in the executor config): the input directory is a
 // queue (inputs are *.jsonl files, STOP is the end) and the output directory receives one result file per input. See
 // directory_queue.h and README.md, "serving 模式（目录即队列）".
@@ -137,7 +142,7 @@ std::string code_search_path() {
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
-    std::string executor, worker_cpus, dashboard;
+    std::string executor, worker_cpus, dashboard, actor_death;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -157,6 +162,7 @@ int main(int argc, char** argv) {
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
             else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
             else if (arg == "--executor") executor = value("--executor");
+            else if (arg == "--actor-death") actor_death = value("--actor-death");
             else if (arg == "--execution-mode") options.execution_mode = value("--execution-mode");
             else if (arg == "--worker-cpus") worker_cpus = value("--worker-cpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
@@ -174,7 +180,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
-                "[--executor loop|pools] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
+                "[--executor loop|pools] [--actor-death fail|retry] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
                 "[--ray-address HOST:PORT] [--dashboard URL] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -214,6 +220,20 @@ int main(int argc, char** argv) {
             options.execution_path = curator::RayExecutionPath::kStageActorPools;
         } else {
             throw std::invalid_argument("--executor must be 'loop' (default) or 'pools'");
+        }
+        if (!actor_death.empty()) {
+            // The pools path has its own failure handling, so the option is refused there rather than ignored.
+            if (options.execution_path != curator::RayExecutionPath::kStreamingLoop) {
+                throw std::invalid_argument("--actor-death applies to the loop executor only (--executor loop)");
+            }
+            if (actor_death == "fail") {
+                options.actor_death = curator::ActorDeathPolicy::kFail;
+            } else if (actor_death == "retry") {
+                options.actor_death = curator::ActorDeathPolicy::kRetry;
+            } else {
+                throw std::invalid_argument("--actor-death must be 'fail' (default, as upstream) or 'retry' "
+                                            "(non-upstream)");
+            }
         }
         if (!worker_cpus.empty()) {
             options.worker_cpus = std::atof(worker_cpus.c_str());

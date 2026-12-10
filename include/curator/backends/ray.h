@@ -36,6 +36,18 @@ namespace curator {
 //     BATCH order. It is used only when selected explicitly.
 enum class RayExecutionPath { kStreamingLoop, kStageActorPools };
 
+// What the loop does when a stage actor dies in the middle of a call (--actor-death; loop only).
+//   kFail (default, upstream): the run fails at once and no output is written. Upstream's _process_completed_task
+//     (cosmos_xenna ray_utils/actor_pool.py 1422-1460) calls ray.get on the call's ref with no try/except, so the
+//     RayActorError of a dead actor leaves update() (streaming.py 674, no handler) and the pipeline fails.
+//   kRetry (non-upstream, --actor-death retry): the calls the dead actor held are resubmitted to a replacement actor
+//     (the same worker id, a new generation), up to kMaxCallRetries times per call. Upstream has no such recovery
+//     (no max_restarts, no max_task_retries anywhere in cosmos_xenna). The cost: every chunk the dead actor had in
+//     flight is computed again, and the replacement runs the stage's setup again.
+// A setup call lost to its actor is a setup failure under both policies (max_setup_failure_percentage, upstream
+// 837-881). The pools path (--executor pools) has its own failure handling and does not use this option.
+enum class ActorDeathPolicy { kFail, kRetry };
+
 // The inputs and results of a SERVING run (execution_mode "serving"). Upstream's serving queues are in-process queues
 // (specs.py ServingQueues); here the driver supplies them, and the loop reaches them through this interface. The
 // driver's implementation is a directory queue (src/ray_api/directory_queue.h).
@@ -79,8 +91,11 @@ struct RayExecutorOptions {
     // given, curator-ray-api fills it from the dashboard before the run.
     double cluster_cpus = 0.0;
     // Longest the driver waits with work in flight and no batch finishing. A batch whose actor died
-    // never resolves, so without this the run would wait forever (--stall-timeout-s).
+    // never resolves, so without this the run would wait forever (--stall-timeout-s). On the loop path a
+    // call that gets no result in this time fails the run under kFail, and is resubmitted under kRetry.
     double stall_timeout_s = 600.0;
+    // What happens when a stage actor dies mid-call on the loop path (see ActorDeathPolicy). Default fail, as upstream.
+    ActorDeathPolicy actor_death = ActorDeathPolicy::kFail;
     // GPUs the cluster offers, declared by the operator (--cluster-gpus), checked like cluster_cpus.
     // 0 disables the check.
     double cluster_gpus = 0.0;

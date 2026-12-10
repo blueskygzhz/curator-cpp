@@ -6,11 +6,14 @@
 #include "curator/backends/pipeline_spec.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
 
+#include <ray/api/ray_exception.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -54,8 +57,12 @@ bool key_less(const std::vector<std::size_t>& a, const std::vector<std::size_t>&
 
 }  // namespace
 
-RayActorRuntime::RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s)
-    : stages_(std::move(stages)), stall_timeout_s_(stall_timeout_s), counters_(stages_.size()) {
+RayActorRuntime::RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s,
+                                 ActorDeathPolicy actor_death)
+    : stages_(std::move(stages)),
+      stall_timeout_s_(stall_timeout_s),
+      actor_death_(actor_death),
+      counters_(stages_.size()) {
     if (!(stall_timeout_s_ > 0.0)) {
         throw std::invalid_argument("stall timeout must be positive");
     }
@@ -289,7 +296,7 @@ void RayActorRuntime::refresh(const std::vector<ObjectHandle>& call_handles) {
         if (ready.count(call.ref.ID()) != 0) {
             finish_call(handle);
         } else if (current - call.submitted_s > stall_timeout_s_) {
-            lose_call(handle, "no result within the stall timeout");
+            lose_call(handle, LossKind::kStalled, "no result within the stall timeout");
         }
     }
 }
@@ -299,11 +306,15 @@ void RayActorRuntime::finish_call(ObjectHandle call_handle) {
     std::shared_ptr<std::string> value;
     try {
         value = call.ref.Get();
+    } catch (const ray::internal::RayActorException& error) {
+        // The Python RayActorError: the actor process died (or was killed) before it returned.
+        lose_call(call_handle, LossKind::kActorDied, printable(error.what()));
+        return;
     } catch (const std::exception& error) {
-        lose_call(call_handle, printable(error.what()));
+        lose_call(call_handle, LossKind::kError, printable(error.what()));
         return;
     } catch (...) {
-        lose_call(call_handle, "unknown error");
+        lose_call(call_handle, LossKind::kError, "unknown error");
         return;
     }
     const std::string text = value ? *value : std::string();
@@ -319,25 +330,46 @@ void RayActorRuntime::finish_call(ObjectHandle call_handle) {
     call.input.shrink_to_fit();
 }
 
-void RayActorRuntime::lose_call(ObjectHandle call_handle, const std::string& reason) {
+void RayActorRuntime::lose_call(ObjectHandle call_handle, LossKind kind, const std::string& detail) {
     Call& call = calls_.at(call_handle);
     counters_[call.stage].lost_calls += 1;
     if (call.is_init) {
+        // A setup lost to its actor is a setup failure under both policies (upstream actor_pool.py 837-881).
         call.done = true;
-        call.result = "ERR\nstage setup did not finish (" + reason + ")";
-        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " setup lost its actor (" << reason
+        call.result = "ERR\nstage setup did not finish (" + detail + ")";
+        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " setup lost its actor (" << detail
                   << ")\n";
         return;
     }
+    if (actor_death_ == ActorDeathPolicy::kFail) {
+        // Upstream (actor_pool.py 1422-1460, _process_completed_task): ray.get raises, the error leaves update()
+        // (streaming.py 674) and the pipeline fails. The message names the stage pool and the actor (worker id).
+        std::ostringstream message;
+        message << stages_[call.stage].pool_name << ": actor " << call.worker_id;
+        switch (kind) {
+            case LossKind::kActorDied:
+                message << " died during process_data (RayActorError); the upstream pipeline fails here";
+                break;
+            case LossKind::kStalled:
+                message << " has no result within the stall timeout (" << stall_timeout_s_
+                        << " s) during process_data; the run fails here (--actor-death retry resubmits instead)";
+                break;
+            case LossKind::kError:
+                message << " failed during process_data (" << detail << "); the upstream pipeline fails here";
+                break;
+        }
+        throw std::runtime_error(message.str());
+    }
+    // kRetry (non-upstream, --actor-death retry): resubmit the call, as the port did before the policy existed.
     if (call.attempts >= kMaxCallRetries) {
         call.done = true;
-        call.result = "ERR\nbatch lost its actor (" + reason + ") with no retries left";
+        call.result = "ERR\nbatch lost its actor (" + detail + ") with no retries left";
         call.input.clear();
-        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << reason
+        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << detail
                   << ") with no retries left\n";
         return;
     }
-    std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << reason
+    std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << detail
               << "), resubmitting (attempt " << call.attempts + 2 << ")\n";
     // Replace the actor unless an earlier loss of this worker already did.
     if (actors_.count(call.worker_id) == 0) {

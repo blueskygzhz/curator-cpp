@@ -1045,7 +1045,11 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
     const scheduling::ClusterResources cluster(std::move(node_map));
     scheduling::WorkerAllocator allocator(cluster);
 
-    RayActorRuntime runtime(actor_specs, options_.stall_timeout_s);
+    if (options_.actor_death == ActorDeathPolicy::kRetry) {
+        std::cerr << "curator-ray-api: non-upstream: retry on actor death (--actor-death retry): a call whose actor "
+                     "died is resubmitted to a replacement actor (a bounded number of times per call)\n";
+    }
+    RayActorRuntime runtime(actor_specs, options_.stall_timeout_s, options_.actor_death);
     streaming::LoopPipelineSpec loop;
     loop.pipeline = pipeline_spec;
     for (std::size_t i = 0; i < batches.size(); ++i) {

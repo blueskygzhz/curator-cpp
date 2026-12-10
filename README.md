@@ -141,6 +141,13 @@ ray start --head --port 6379
 
 **GPU 限制**：loop 尚未放置 GPU 阶段。流水线中任一阶段 `gpus > 0` 时，默认执行器在连接 Ray 之前以退出码 2 拒绝，消息为 `<阶段> requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools 显式选择旧路径`，不会静默回退。需要 GPU 阶段时显式使用 `--executor pools`（并给出 `--cluster-gpus`）。
 
+**actor 死亡（`--actor-death`，默认 `fail`，与上游一致）**：loop 中某个阶段的 actor 在调用中途死亡（被 kill、OOM 等）时：
+
+- **默认 `fail`（与上游一致）**：上游的 `_process_completed_task`（cosmos-xenna `ray_utils/actor_pool.py` 1422-1460 行）直接 `ray.get` 结果，没有 try/except；`RayActorError` 穿过 `update()`（`pipelines/private/streaming.py` 674 行）使流水线失败。上游也没有 `max_restarts` / `max_task_retries`，因此调用中途没有任何恢复。驱动的行为相同：以退出码 2 结束，错误信息包含阶段名与 actor 标识，例如 `Stage 00 - ScoreFilter: actor Stage 00 - ScoreFilter-1 died during process_data (RayActorError); the upstream pipeline fails here`。不写输出，不重投递，不静默丢弃；stall 超时（`--stall-timeout-s`）同样使运行失败。
+- **`--actor-death retry`（非上游选项）**：死亡 actor 上的调用被重新提交到替换 actor（同一 worker id，新的 generation），每个调用最多重试 2 次，之后失败。开启时驱动打印 `non-upstream: retry on actor death`。**代价是整队列重投递**：死亡 actor 上在途的全部调用（一个 task 的所有 chunk，可能有上万次调用）都在替换 actor 上重新计算，替换 actor 重新执行 setup，日志中每次重投递打印一行 `batch lost its actor`。仅对 `--executor loop` 有效，与 `--executor pools` 同用时以退出码 2 拒绝。
+
+实现位置：`src/ray_api/ray_actor_runtime.cc` 的 `lose_call`（fail 在此抛出，retry 在此重投递，`kMaxCallRetries` 为重试上限），策略枚举 `ActorDeathPolicy`（`include/curator/backends/ray.h`）。
+
 ```sh
 # 默认 loop，CPU 数从 dashboard 读取
 ./build-rayapi/curator-ray-api --ray-address <head>:6379 \
@@ -150,10 +157,16 @@ ray start --head --port 6379
 ./build-rayapi/curator-ray-api --ray-address <head>:6379 --cluster-cpus 32 \
     --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
 
+# 非上游：stage actor 死亡后重投递（代价见上）
+./build-rayapi/curator-ray-api --ray-address <head>:6379 --actor-death retry \
+    --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
+
 # GPU 阶段：显式选择旧路径
 ./build-rayapi/curator-ray-api --ray-address <head>:6379 --executor pools --cluster-gpus 1 \
     --input-dir /data/in --output-dir /data/out --pipeline pipeline-gpu.json
 ```
+
+集群门：`tools/acceptance/check.py --cluster HOST:PORT` 的 `cluster.actor_death.fail`（默认：杀 actor 后驱动非零退出并报告阶段与 actor）与 `cluster.actor_death.retry`（显式 `retry`：杀 actor 后退出 0，输出与 CLI 逐字节一致）。
 
 ### serving 模式（目录即队列）
 

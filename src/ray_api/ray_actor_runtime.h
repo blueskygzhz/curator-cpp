@@ -16,10 +16,16 @@
 //   kill / cancel_*     -> ray::Kill of the actor; cancel_task reports that nothing was removed (no stealing),
 //                          cancel_object does nothing (the Ray C++ API has no ray.cancel).
 //
-// Failure handling matches the actor-pool path (ray.cc): a call whose actor died (its Get raises), or that has
-// no result within stall_timeout_s, is resubmitted to a replacement actor (the same worker id, a new
-// generation) up to kMaxCallRetries times; after that it fails. A stage failure ("ERR") fails the run unless
-// the stage ignores failures; "ERRRESTART" drops the chunk and asks the pool to replace the worker.
+// Failure handling (ActorDeathPolicy, include/curator/backends/ray.h). A call whose actor died (its Get raises
+// ray::internal::RayActorException), or that has no result within stall_timeout_s, is:
+//   kFail (default, upstream): the error is thrown out of the runtime call that noticed it, so it leaves the
+//     streaming loop's update() and the run fails. Upstream's _process_completed_task (actor_pool.py 1422-1460)
+//     has no try/except around ray.get; see actor_pool.cc process_completed_task and ray_actor_runtime.cc lose_call.
+//   kRetry (non-upstream): resubmitted to a replacement actor (the same worker id, a new generation) up to
+//     kMaxCallRetries times; after that it fails.
+// A setup call lost to its actor is a setup failure (get_setup throws; the pool applies
+// max_setup_failure_percentage). A stage failure ("ERR") fails the run unless the stage ignores failures;
+// "ERRRESTART" drops the chunk and asks the pool to replace the worker.
 //
 // Samples: the loop's references stand for JSONL texts (samples). Each sample has a key (a vector of
 // indices) that orders it in the run: input partition i has key {i}; output chunk j of sample k has key k + {j}.
@@ -37,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include "curator/backends/ray.h"
 #include "curator/third_party/cosmos_xenna/ray_utils/actor_pool.h"
 #include "stage_actor.h"
 
@@ -78,7 +85,8 @@ struct RayStageCounters {
 class RayActorRuntime : public cosmos_xenna::ray_utils::ActorRuntime {
 public:
     // stall_timeout_s: a call with no result after this long counts as lost (see the header comment).
-    RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s);
+    // actor_death: what a lost call does (see ActorDeathPolicy).
+    RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s, ActorDeathPolicy actor_death);
     // Kills every actor that is still alive.
     ~RayActorRuntime() override;
 
@@ -151,6 +159,10 @@ private:
 
     static constexpr int kMaxCallRetries = 2;
 
+    // Why a call was lost: its Get raised RayActorException (the actor died), no result came within
+    // stall_timeout_s, or its Get raised another error.
+    enum class LossKind { kActorDied, kStalled, kError };
+
     double now() const;
     ObjectHandle new_handle();
     std::size_t stage_of_worker(const std::string& worker_id) const;
@@ -160,12 +172,14 @@ private:
                               std::vector<std::size_t> key);
     void refresh(const std::vector<ObjectHandle>& call_handles);
     void finish_call(ObjectHandle call_handle);
-    void lose_call(ObjectHandle call_handle, const std::string& reason);
+    // kFail: throws. kRetry: resubmits the call, or fails it after kMaxCallRetries.
+    void lose_call(ObjectHandle call_handle, LossKind kind, const std::string& detail);
     bool task_done(const Task& task) const;
     std::vector<ObjectHandle> pending_calls(const std::vector<ObjectHandle>& call_handles) const;
 
     std::vector<RayStageActorSpec> stages_;
     double stall_timeout_s_;
+    ActorDeathPolicy actor_death_;
     std::vector<RayStageCounters> counters_;
     ObjectHandle next_handle_ = 1;
     std::map<ObjectHandle, Sample> samples_;
