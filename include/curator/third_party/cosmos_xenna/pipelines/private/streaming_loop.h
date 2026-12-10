@@ -34,13 +34,24 @@
 //   specs.override_with_pipeline_params (pipelines.py line 462) -> the caller applies it; run_pipeline reads the
 //                                    stage fields as they are, as upstream does.
 //
+// SERVING mode (execution_mode == kServing) runs the same loop with the serving branches of upstream:
+//   * source poll: after the autoscaler measurements, before the tasks are added (lines 697-709). A non-blocking get
+//     from the source; an empty source is skipped; a None item (kStop) is the termination signal and ends the loop at
+//     once (lines 703-705). An item goes to the input queue (line 709).
+//   * sink: the last stage's completed tasks go to the sink, in the order they were popped, instead of the output
+//     queue (lines 723-727). When serving queues are given, the sink takes them in any mode, as upstream does (line
+//     723 tests serving_queues, not the mode).
+//   * no stage is ever marked done in SERVING, so the loop never ends because the input ran out (lines 799-801).
+//   * serving_queues None in SERVING mode is an error (the upstream assert, line 699). It is raised as
+//     std::invalid_argument, because the caller supplies the queues.
+// The upstream queues are in-process multiprocessing queues. The C++ runtime has none, so the Ray driver supplies
+// its own source and sink (a directory queue; see the README, "serving").
+//
 // Not ported:
-//   * SERVING mode. run_pipeline rejects it with std::invalid_argument. The serving queues (lines 698-709,
-//     723-727, 800-801) are not implemented.
 //   * PipelineMonitor (lines 649-655, 686-689), _StreamingLoopMetrics (lines 640, 691-692), the executor timing
 //     (lines 659-693 and 795, 822-823) and all logging. None of it changes what the loop does.
 //   * The "initial length" passed to PipelineMonitor (line 608): it is only used by the monitor.
-//   * ray.get on the serving sink, which SERVING mode alone uses.
+//   * ray.get on the serving sink: the sink receives the reference (see ServingSink).
 //
 // Deviations and details:
 //   * ActorPool.stop() (actor_pool.py 1496-1526) is not a method of the port. LoopPool::stop deletes every worker
@@ -57,7 +68,9 @@
 //   * The first-stage branch of upstream lines 777-778 (`elif maybe_task is None: break`) follows an `if` on the same
 //     test, so it cannot run; it is not ported.
 //
-// Errors: a SERVING pipeline throws std::invalid_argument. Insufficient CPU or GPU (upstream ValueError) throws
+// Errors: a SERVING pipeline without serving_queues throws std::invalid_argument when the loop reaches the source
+// poll (upstream AssertionError, line 699; the C++ caller supplies the queues, so it is an argument error). Insufficient
+// CPU or GPU (upstream ValueError) throws
 // std::invalid_argument. A missing mode_specific or slots_per_actor (upstream assert) throws std::logic_error.
 // A zero autoscale_interval_s (upstream ZeroDivisionError) throws std::domain_error. Errors from the pools, the
 // autoscaler and the allocator propagate unchanged.
@@ -117,11 +130,40 @@ private:
     Sleeper sleeper_;
 };
 
+// The result of source.get(block=False) (streaming.py lines 701-709). kEmpty is queue.Empty (line 706), kItem a task,
+// and kStop a None task, the termination signal (lines 703-705).
+enum class ServingGet { kEmpty, kItem, kStop };
+
+// The source half of upstream's ServingQueues (specs.py line 463-466). The loop polls it once per round in SERVING
+// mode. On kItem, *item is the object the loop appends to the input queue, as upstream appends the task.
+class ServingSource {
+public:
+    virtual ~ServingSource() {}
+    virtual ServingGet try_get(ObjectHandle* item) = 0;
+};
+
+// The sink half of ServingQueues (specs.py line 467-468). The loop hands it the reference of one result, where
+// upstream calls sink.put(ray.get(data_ref), block=True, timeout=None) (line 727). The fetch (ray.get) is the sink's:
+// its put receives the reference and writes the value it stands for. put blocks until the value is accepted.
+class ServingSink {
+public:
+    virtual ~ServingSink() {}
+    virtual void put(ObjectHandle data_ref) = 0;
+};
+
+// ServingQueues (specs.py 463-469): both queues, or none. The pointers are not owned; they must outlive the call.
+struct ServingQueues {
+    ServingSource* source = nullptr;
+    ServingSink* sink = nullptr;
+};
+
 // The pipeline as run_pipeline reads it: the config with mode_specific, and the stages in order, and the initial
-// input (pipeline_spec.input_data, placed under the node None, line 606).
+// input (pipeline_spec.input_data, placed under the node None, line 606). serving_queues is PipelineSpec's (line 490):
+// null when upstream has None there.
 struct LoopPipelineSpec {
     AutoscalerPipelineSpec pipeline;
     std::vector<ObjectHandle> input_data;
+    const ServingQueues* serving_queues = nullptr;
 };
 
 // The state the round hook can read. The references are valid during the call only.
@@ -162,8 +204,8 @@ struct PipelineResult {
 void verify_enough_resources(const AutoscalerPipelineSpec& pipeline_spec,
                              const scheduling::ClusterResources& cluster_resources);
 
-// run_pipeline (streaming.py lines 589-832), the STREAMING loop. Like upstream, it checks the execution mode only
-// for SERVING. The allocator is the one the pools and the autoscaler share; it is updated as the pools add and
+// run_pipeline (streaming.py lines 589-832), the STREAMING loop, and the SERVING loop when the config is kServing
+// (see the header comment). The allocator is the one the pools and the autoscaler share; it is updated as the pools add and
 // delete worker groups. The runtime serves every pool's actors, and rng is the module-level RNG of upstream (the
 // queues shuffle with it, in order).
 PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::ClusterResources& cluster_resources,

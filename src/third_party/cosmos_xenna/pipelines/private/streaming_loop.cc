@@ -148,9 +148,12 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
                             const LoopHooks& hooks) {
     const AutoscalerPipelineSpec& pipeline_spec = spec.pipeline;
     const private_::PipelineConfig& config = pipeline_spec.config;
-    if (config.execution_mode == private_::ExecutionMode::kServing) {
-        throw std::invalid_argument("SERVING mode is not ported");
+    const ServingQueues* serving_queues = spec.serving_queues;
+    if (serving_queues != nullptr && (serving_queues->source == nullptr || serving_queues->sink == nullptr)) {
+        // ServingQueues is a pair: upstream builds both queues together (specs.py 463-469).
+        throw std::invalid_argument("serving_queues needs both a source and a sink");
     }
+    const bool serving = config.execution_mode == private_::ExecutionMode::kServing;
     verify_enough_resources(pipeline_spec, cluster_resources);  // line 597
     if (!config.has_mode_specific) {
         throw std::logic_error("mode_specific is None (upstream assert, line 598)");  // line 598
@@ -237,6 +240,28 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
         // only log, and are not ported.
         autoscaler.add_measurements(pool_extra_metadatas);
 
+        // In SERVING mode, poll the source queue for new-arriving requests (lines 697-709).
+        if (serving) {
+            // assert pipeline_spec.serving_queues is not None (line 699)
+            if (serving_queues == nullptr) {
+                throw std::invalid_argument("SERVING mode needs serving_queues (upstream assert, streaming.py line 699)");
+            }
+            // source.get(block=False) (line 701)
+            ObjectHandle new_task = 0;
+            const ServingGet got = serving_queues->source->try_get(&new_task);
+            if (got == ServingGet::kStop) {
+                // consider a None task as a termination signal (lines 703-705): the loop ends here, before the tasks
+                // are added and before the round hook, as the upstream break does.
+                break;
+            }
+            if (got == ServingGet::kItem) {
+                // input_queue.by_node_id[None].append(new_task) (line 709). extend adds one ref to the None node and
+                // records no sample count, as append does.
+                input_queue.extend(NodeId::none(), std::vector<ObjectHandle>(1, new_task));
+            }
+            // queue.Empty (line 706): nothing to do this round.
+        }
+
         // Add tasks if needed and able (lines 714-793). Start from the back.
         for (std::size_t idx = num_stages; idx-- > 0;) {
             ray_utils::ActorPool& pool = *pools[idx];
@@ -247,9 +272,19 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
             const bool is_last_stage = idx == num_stages - 1;
             const bool is_first_stage = idx == 0;
             if (is_last_stage) {
-                // Serving is not ported. The outputs are kept for the return value only when asked for (lines
-                // 728-733); otherwise they are dropped.
-                if (config.return_last_stage_outputs) {
+                if (serving_queues != nullptr) {
+                    // The results go to the sink (lines 723-727): sink.put(ray.get(data_ref), block=True,
+                    // timeout=None) for each ref of each completed task, in the order the tasks were popped. The
+                    // fetch is the sink's (see ServingSink). The output queue is not filled, so the return value
+                    // holds no outputs.
+                    for (const Task& task : completed_tasks) {
+                        for (ObjectHandle data_ref : task.task_data) {
+                            serving_queues->sink->put(data_ref);
+                        }
+                    }
+                } else if (config.return_last_stage_outputs) {
+                    // The outputs are kept for the return value only when asked for (lines 728-733); otherwise
+                    // they are dropped.
                     for (const Task& task : completed_tasks) {
                         output_queue.add_task(task);
                     }
@@ -335,6 +370,10 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
         // Determine if any stages are finished. A stage that is done is stopped (lines 798-814). A pool can never
         // become "undone", so the scan stops at the first stage that is not done.
         for (std::size_t idx = 0; idx < num_stages; ++idx) {
+            // In SERVING mode no stage is ever marked done: upstream breaks at the first stage (lines 799-801).
+            if (serving) {
+                break;
+            }
             if (stage_is_dones[idx]) {
                 continue;
             }
