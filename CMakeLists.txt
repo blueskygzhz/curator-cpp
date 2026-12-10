@@ -210,6 +210,10 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-batch-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_batch COMMAND curator-cosmos-xenna-batch-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_batch_fixture.txt")
+    add_executable(curator-cosmos-xenna-serving-tests tests/cosmos_xenna_serving_test.cc)
+    target_link_libraries(curator-cosmos-xenna-serving-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_serving COMMAND curator-cosmos-xenna-serving-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_serving_fixture.txt")
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"

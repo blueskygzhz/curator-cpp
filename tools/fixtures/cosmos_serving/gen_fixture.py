@@ -1,82 +1,82 @@
 #!/usr/bin/env python3
-"""Generates tests/fixtures/cosmos_pipeline_loop_fixture.txt by running the upstream run_pipeline.
+"""Generates tests/fixtures/cosmos_serving_fixture.txt by running the upstream run_pipeline in SERVING mode.
 
 Development-time only. The C++ runtime never runs Python; the committed fixture is replayed round by round by
-tests/cosmos_xenna_pipeline_loop_test.cc. Upstream: cosmos-xenna 0.2.0, streaming.run_pipeline
-(cosmos_xenna/pipelines/private/streaming.py lines 589-832) together with the Queue, the Autoscaler and the
-ActorPool it drives. The main loop itself is the upstream code, unmodified.
+tests/cosmos_xenna_serving_test.cc. Upstream: cosmos-xenna 0.2.0, streaming.run_pipeline with
+execution_mode=SERVING (cosmos_xenna/pipelines/private/streaming.py lines 589-832; the serving branches are 697-709,
+723-727 and 799-801) and the ServingQueues of specs.py (lines 463-469), together with the Queue, the Autoscaler and the
+ActorPool the loop drives. The loop itself is the upstream code, unmodified. The SERVING and STREAMING scenarios both
+use streaming.run_pipeline, as pipelines.py lines 492-493 dispatch SERVING there.
 
 Run from the repository root (needs the cosmos_xenna 0.2.0 package and its ray/attrs dependencies):
 
-    python3 tools/fixtures/cosmos_pipeline_loop/gen_fixture.py > tests/fixtures/cosmos_pipeline_loop_fixture.txt
+    python3 tools/fixtures/cosmos_serving/gen_fixture.py > tests/fixtures/cosmos_serving_fixture.txt
 
-Feasibility: no Ray cluster is needed, and the loop itself is not changed. Only the Ray boundary and the clock are
-replaced, in-process:
+Feasibility: no Ray cluster is needed. Only the Ray boundary, the clock and the two queues are replaced, in-process,
+as in tools/fixtures/cosmos_pipeline_loop/gen_fixture.py:
 
-  * ray.put / ray.get / ray.wait / ray.kill / ray.cancel: a fake object store. A reference is created by
-    ray.put, by a setup call, or by a process_data call (the dynamic reference, its metadata reference and one
-    reference per output). A setup reference is ready one round after it was issued. Actors run their calls in
-    FIFO order, one at a time: a call starts at a round boundary when the actor is idle, and it is ready
-    (latency + extra) rounds after it started, where latency is the scenario's and extra is the actor's (see
-    Actor). cancel_task removes a call that has not started.
+  * ray.put / ray.get / ray.wait / ray.kill / ray.cancel: a fake object store (see Store). A sink value is the output
+    reference itself: ray.get returns it, and the sink records its id.
+  * The source is a scripted queue (FakeSource). Its get(block=False) returns the next item, raises queue.Empty when
+    nothing is queued, and returns None for the stop item (the upstream termination signal). The script is the
+    arrival list of the scenario: at the end of round r the k items of the arrival (r, k) are queued (round -1: before
+    the loop). The stop item is queued at the end of the stop round. Item values are integers numbered in queue order,
+    after the input values 1..input.
+  * The sink (FakeSink) records the id of every reference it is given, in order.
   * NodeAffinitySchedulingStrategy accepts any node name (the real one validates a Ray node id).
   * stage_worker.StageWorker is replaced by a fake whose .options(...).remote(...) returns a handle.
-  * ray.util.metrics.Gauge / Counter (no metrics agent) and streaming.monitoring.PipelineMonitor (a no-op
-    context manager whose update() returns False). The monitor and the loop metrics only log.
+  * ray.util.metrics.Gauge / Counter (no metrics agent) and streaming.monitoring.PipelineMonitor (a no-op context
+    manager whose update() returns False). The monitor and the loop metrics only log.
   * time.time() of the streaming, actor_pool and timing modules is one simulated clock, SimClock. time.sleep
-    advances it, and so does the round boundary (dt_ms per round). Nothing else moves it, so the C++ replay can
-    reproduce every read.
-  * ThreadPoolExecutor(max_workers=1) is a deferred executor. A submitted autoscale job is due `exec_delay`
-    rounds after its submission and runs at the end of the first round at which it is due, so the pending
-    calculation is observed both pending and finished.
-  * The round boundary is the call timing.RateLimiter.sleep() makes at the end of each iteration of the loop
-    (streaming.py line 821). The subclass calls the upstream sleep, then reads the loop's locals from the
-    caller's frame, records one line, runs the deferred executor, advances the clock by one round, and
-    completes the Ray side of the round.
+    advances it, and so does the round boundary (dt_ms per round). Nothing else moves it.
+  * ThreadPoolExecutor(max_workers=1) is a deferred executor: a submitted autoscale job is due exec_delay rounds after
+    its submission and runs at the end of the first round at which it is due.
+  * The round boundary is the call timing.RateLimiter.sleep() makes at the end of each iteration of the loop (line
+    821). The subclass calls the upstream sleep, then reads the loop's locals from the caller's frame, records one line,
+    moves the arrivals, runs the deferred executor, advances the clock by one round, and completes the Ray side of the
+    round. A round that ends by the stop item never reaches the boundary, as upstream's break skips it.
 
-Determinism. Every scenario seeds the module-level random (random.shuffle in Queue.maybe_get_batch) with its own
-seed. Every container the loop reads is ordered (list, dict insertion order, deque), and the times are written as
-integer milliseconds. Two parts of upstream are not deterministic from one process to the next, and the catalogue
-is drawn so that they cannot change the transcript:
-  * The Rust allocator and autoscaler keep workers and nodes in HashMap. When two choices tie (two equal nodes,
-    or a float sum taken in a different order), the process hash seed decides which one comes out. So each
-    scenario has one node, and every stage has a fixed worker count (num_workers): the autoscaler still runs on its
-    rate limit and its results are applied, but the counts it returns are the requested ones.
-  * The Python set of actor ids and the other hash-ordered sets are not iterated in a way that changes the order
-    here: every worker group has one actor, and no restart kills two groups in one round.
-With one node, the actors of a stage are placed on that node, so all tasks have the same origin node. To keep
-actors from running in lockstep (which would never leave a donor with a queued task while a receiver is idle),
-each actor takes (5 * handle) % 9 extra rounds per call, where handle is its number in creation order.
-Regenerating with other PYTHONHASHSEED values gives the same bytes (checked with six seeds).
+Determinism. Every scenario seeds the module-level random (random.shuffle in Queue.maybe_get_batch) with its own seed.
+Every container the loop reads is ordered, and the times are written as integer milliseconds. The Rust allocator
+keeps workers and nodes in HashMap, so each scenario has one node and every stage has a fixed worker count (num_workers),
+as in the loop fixture. Regenerating with other PYTHONHASHSEED values gives the same bytes (checked with two seeds).
 
 Operation grammar (the fixture is a list of lines):
 
-    scenario <index> stages=<n> nodes=<cpus,...> input=<N> batch=<b,...> slots=<s,...> fixed=<w|->,...>
+    scenario <index> stages=<n> nodes=<cpus,...> input=<N> batch=<b,...> slots=<s,...> fixed=<w,...>
              cpus10=<c,...> window_ms=<ms> min_points=<k> interval_ms=<ms> mult_pct=<p> lower=<k> steal=<0|1>
              poll=<k> lifetime_m=<m> restart_m=<m> return_last=<0|1> latency=<L> dt_ms=<ms> exec_delay=<D>
-             seed=<S>
-                                    the scenario: run_pipeline is called with this spec. nodes are named n0, n1,
-                                    ...; stage i is class Cls<i>; cpus10 is the stage's CPU need in tenths; fixed
-                                    is num_workers or '-' for the autoscaler's choice.
-    r=<round> t=<ms> ap=<0|1> done=<d,...> in=<n> q=<n,...> out=<n> pools=<p;...>
-                                    one line per round, written at the end of the round (the point where the
-                                    upstream loop calls rate_limiter.sleep()). done holds stage_is_dones; in is
-                                    len(input_queue); q holds len of each stage queue; out is len(queues[-1]);
-                                    ap is 1 while an autoscale calculation is pending. Each p is
-                                    slots:ready:pending:used:taskqueue:completed:completed_total:groups:alloc
-                                    for one pool (alloc is the allocator's worker count for the stage).
-    end hooks=<rounds> returned=<0|1> outputs=<ids,...|->
-                                    after run_pipeline returns: the number of rounds, whether it returned the
-                                    last-stage outputs, and the ids of the returned references in order.
+             seed=<S> mode=<serving|streaming> sink=<0|1> arrive=<r:k,...|-> stop=<r|->
+                                    the scenario: run_pipeline is called with this spec. mode selects SERVING or STREAMING
+                                    (the config's execution_mode). sink=1 gives serving_queues (the sink, and the source
+                                    in SERVING mode). arrive lists the arrivals (r is the round at whose end the k items
+                                    are queued; -1 is before the loop). stop is the round at whose end the stop item is
+                                    queued, or '-'.
+    r=<round> t=<ms> ap=<0|1> done=<d,...> in=<n> q=<n,...> out=<n> pools=<p;...> got=<v|-> sink=<ids,...|->
+                                    one line per round, written at the end of the round (the point where the upstream
+                                    loop calls rate_limiter.sleep()). done holds stage_is_dones; in is len(input_queue);
+                                    q holds len of each stage queue; out is len(queues[-1]); ap is 1 while an autoscale
+                                    calculation is pending. Each p is slots:ready:pending:used:taskqueue:completed:
+                                    completed_total:groups:alloc for one pool. got is the item the source returned in
+                                    this round ('-' for none). sink holds the ids the sink received in this round.
+    end hooks=<rounds> returned=<0|1> outputs=<ids,...|-> sunk=<n> stopped=<0|1>
+                                    after run_pipeline returns: the number of rounds, whether it returned the last-stage
+                                    outputs, the ids of the returned references in order, the total number of sink puts,
+                                    and whether the source delivered the stop item.
+    end hooks=<rounds> error=assert
+                                    run_pipeline raised AssertionError (SERVING without serving_queues, streaming.py
+                                    line 699). Only that case raises.
 
 Coverage: the statements of run_pipeline (and of its comprehensions) that the scenarios reach are recorded with
-sys.settrace, and so are the autoscaler and pool events in REQUIRED_COUNTERS. The run fails (GeneratorError)
-when a statement is not reached, except the statements that can only run in SERVING mode, the monitor log body
-(PipelineMonitor is a no-op here) and the unreachable elif at line 778, or when a counter stays at zero.
+sys.settrace, as are the autoscaler and pool events in REQUIRED_COUNTERS. The run fails (GeneratorError) when a
+statement is not reached, except the monitor log body (PipelineMonitor is a no-op here) and the unreachable elif at
+line 778, or when a counter stays at zero.
 """
 
+import collections
 import dis
 import math
+import queue as python_queue
 import random
 import sys
 from types import SimpleNamespace
@@ -90,7 +90,6 @@ from cosmos_xenna.utils import timing
 
 EXPECTED_UPSTREAM_VERSION = "0.2.0"
 GENERATOR_SEED = 20261210
-NUM_SCENARIOS = 72
 MAX_ROUNDS = 6000
 BATCHES = [1, 2, 3, 4, 5]
 SLOTS = [1, 2, 3]
@@ -101,12 +100,31 @@ WINDOWS_MS = [10000, 180000]
 MULTIPLIERS_PCT = [100, 150, 50]
 LOWER_BOUNDS = [1, 2, 8]
 POLLS = [8, 2]
-DT_MS = [4, 50, 250, 500, 1000]
+DT_MS = [250, 500, 1000]
 LATENCIES = [1, 2, 3]
 EXEC_DELAYS = [0, 1, 2]
+GAPS = [1, 2, 5, 40, 150]
+
+# Scenario kinds, in catalogue order, with how many of each. serving-*: SERVING mode; *-no-sink: serving_queues None.
+CATALOGUE = [
+    ("serving-batched", 24),
+    ("serving-idle", 3),
+    ("serving-no-sink", 3),
+    ("serving-restart", 1),
+    ("streaming-sink", 6),
+    ("streaming-no-sink", 2),
+    ("streaming-restart", 1),
+]
 
 # Counters of the upstream events the scenarios must reach (line-level branches are checked by check_coverage).
-REQUIRED_COUNTERS = ["applied", "apply_pending", "start_skipped_pending", "steal_ok", "restart", "pool_stop"]
+REQUIRED_COUNTERS = ["applied", "apply_pending", "start_skipped_pending", "steal_ok", "restart", "pool_stop",
+                     "serving_item", "serving_empty", "serving_stop", "sink_put", "serving_error"]
+
+COUNTERS = {}
+
+
+def count(name):
+    COUNTERS[name] = COUNTERS.get(name, 0) + 1
 
 
 class GeneratorError(RuntimeError):
@@ -182,8 +200,8 @@ class Call:
 class Actor:
     """The fake StageWorker: a FIFO of calls, one running at a time.
 
-    Actors are not all equally fast: an actor takes extra_latency more rounds per call, where extra_latency is its
-    handle number modulo 3. Equal actors finish in lockstep and never leave a donor with a queued task while a
+    Actors are not all equally fast: each actor takes (5 * handle) % 9 extra rounds per call, where handle is its
+    number in creation order. Equal actors finish in lockstep and never leave a donor with a queued task while a
     receiver is idle, so work stealing would never be exercised.
     """
 
@@ -324,6 +342,36 @@ class Store:
 STORE = Store()
 
 
+class Serving:
+    """The scripted ServingQueues of one scenario: the source's arrivals and stop item, and the sink's record."""
+
+    def __init__(self):
+        self.reset(None)
+
+    def reset(self, sc):
+        self.source = collections.deque()
+        self.arrive = list(sc["arrive"]) if sc is not None else []
+        self.stop = sc["stop"] if sc is not None else None
+        self.next_value = sc["input"] + 1 if sc is not None else 1
+        self.last_got = None
+        self.round_sinks = []
+        self.sunk = 0
+        self.stopped = False
+
+    def push_round(self, round_index):
+        """The arrivals of one round, then its stop item. Round -1 runs before the loop; round r runs at the end of r."""
+        for arrival_round, items in self.arrive:
+            if arrival_round == round_index:
+                for _ in range(items):
+                    self.source.append(self.next_value)
+                    self.next_value += 1
+        if self.stop == round_index:
+            self.source.append(None)
+
+
+SERVING = Serving()
+
+
 def fake_put(value):
     del value  # the value itself is not needed: only references flow through the loop
     return STORE.new_ref("put")
@@ -417,6 +465,38 @@ class FakeStageWorker:
         return FakeOptions()
 
 
+class FakeSource:
+    """The source queue: get(block=False) returns the next item, raises queue.Empty, or returns None (stop)."""
+
+    def get(self, block=True, timeout=None):
+        if block is not False or timeout is not None:
+            raise GeneratorError("upstream polls the source with get(block=False)")
+        if not SERVING.source:
+            count("serving_empty")
+            raise python_queue.Empty()
+        value = SERVING.source.popleft()
+        if value is None:
+            count("serving_stop")
+            SERVING.stopped = True
+            return None
+        count("serving_item")
+        SERVING.last_got = value
+        return value
+
+
+class FakeSink:
+    """The sink queue: records the id of each output reference it is given, in order."""
+
+    def put(self, value, block=True, timeout=None):
+        if block is not True or timeout is not None:
+            raise GeneratorError("upstream puts to the sink with block=True, timeout=None")
+        if not isinstance(value, Ref) or value.kind != "out":
+            raise GeneratorError("the sink got %r, not an output reference" % (value,))
+        count("sink_put")
+        SERVING.round_sinks.append(value.id)
+        SERVING.sunk += 1
+
+
 class FakeCounter:
     def __init__(self, *args, **kwargs):
         del args, kwargs
@@ -502,9 +582,11 @@ def format_round(round_index, frame):
         )))
     queue_fields = ",".join(str(len(queue)) for queue in queues)
     pending = 1 if autoscaler._autoscale_future is not None else 0
-    return "r=%d t=%d ap=%d done=%s in=%d q=%s out=%d pools=%s" % (
+    got = "-" if SERVING.last_got is None else str(SERVING.last_got)
+    sunk = ",".join(str(ident) for ident in SERVING.round_sinks) if SERVING.round_sinks else "-"
+    return "r=%d t=%d ap=%d done=%s in=%d q=%s out=%d pools=%s got=%s sink=%s" % (
         round_index, fmt_ms(SimClock.now), pending, dones, len(frame["input_queue"]), queue_fields,
-        len(queues[-1]) if queues else 0, ";".join(pool_fields))
+        len(queues[-1]) if queues else 0, ";".join(pool_fields), got, sunk)
 
 
 ROUND_LINES = []
@@ -514,8 +596,11 @@ def round_end(frame):
     if STORE.round >= MAX_ROUNDS:
         raise GeneratorError("the loop did not finish within %d rounds" % MAX_ROUNDS)
     ROUND_LINES.append(format_round(STORE.round, frame))
+    SERVING.last_got = None
+    SERVING.round_sinks = []
     STORE.pump()
     SimClock.now += STORE.dt
+    SERVING.push_round(STORE.round)  # the arrivals of this round are polled in the next one
     STORE.round += 1
     STORE.progress()
 
@@ -525,83 +610,117 @@ def round_end(frame):
 # ---------------------------------------------------------------------------
 
 
+def split_total(total, parts):
+    """total split into parts positive sizes, the larger ones first."""
+    base, extra = divmod(total, parts)
+    return [base + 1 if index < extra else base for index in range(parts)]
+
+
+def make_scenario(index, kind, lcg):
+    mode = "serving" if kind.startswith("serving") else "streaming"
+    sink = 0 if kind.endswith("no-sink") else 1
+    restart = kind.endswith("restart")
+    stages = 1 if restart else (1, 2, 3)[index % 3]
+    steal = 0 if restart else index % 2
+    batch = [lcg.pick(BATCHES) for _ in range(stages)]
+    slots = [lcg.pick([2, 3]) if steal else lcg.pick(SLOTS) for _ in range(stages)]
+    fixed = [(2 + lcg.below(2)) if steal else (1 + lcg.below(3)) for _ in range(stages)]
+    cpus = [lcg.pick(CPUS_TENTHS) for _ in range(stages)]
+    node_cpus = [lcg.pick(NODE_CPUS)]
+    # _verify_enough_resources: each stage needs cpus * num_workers CPUs (tenths here).
+    needed_tenths = sum(c * w for c, w in zip(cpus, fixed))
+    spare_tenths = 40 if steal else 0  # room for an autoscaled stage to grow
+    while sum(node_cpus) * 10 < needed_tenths + spare_tenths:
+        node_cpus[0] += 4
+    arrive = []
+    stop = None
+    total_input = 0
+    if restart:
+        # worker_max_lifetime_m is one minute and a round is one second: the pipeline must run for more than a minute
+        # with an actor that is ready, so the restart path (remove + add of the same group) is taken.
+        batch = [1]
+        fixed = [1]
+        cpus = cpus[:1]
+        lifetime_m = 1
+        dt_ms = 1000
+        latency = 3
+        if mode == "serving":
+            arrive = [(-1, 5), (40, 5), (95, 5)]
+            stop = 130
+        else:
+            total_input = 60
+    else:
+        lifetime_m = 0
+        latency = lcg.pick(LATENCIES)
+        dt_ms = lcg.pick(DT_MS)
+        if kind == "serving-batched":
+            total = 3 + lcg.below(16)
+            batches_n = 2 + lcg.below(3)
+            round_index = lcg.pick([-1, 0, 3, 9])
+            for size in split_total(total, batches_n):
+                arrive.append((round_index, size))
+                round_index += lcg.pick(GAPS)
+            stop = arrive[-1][0] + lcg.pick([1, 3, 20, 60])
+            total_input = 2 if index % 4 == 1 else 0
+        elif kind == "serving-idle":
+            stop = [-1, 0, 37][index % 3]
+        elif kind == "serving-no-sink":
+            arrive = [(-1, 2)]
+            stop = 3
+        else:
+            total_input = 2 + lcg.below(39)
+    return {
+        "index": index,
+        "kind": kind,
+        "mode": mode,
+        "sink": sink,
+        "stages": stages,
+        "node_cpus": node_cpus,
+        "input": total_input,
+        "batch": batch,
+        "slots": slots,
+        "fixed": fixed,
+        "cpus10": cpus,
+        "window_ms": lcg.pick(WINDOWS_MS),
+        "min_points": lcg.pick([1, 5]),
+        "interval_ms": lcg.pick(INTERVALS_MS),
+        "mult_pct": lcg.pick(MULTIPLIERS_PCT),
+        "lower": lcg.pick(LOWER_BOUNDS),
+        "steal": steal,
+        "poll": lcg.pick(POLLS),
+        "lifetime_m": lifetime_m,
+        "restart_m": 1,
+        "return_last": index % 2,
+        "latency": latency,
+        "dt_ms": dt_ms,
+        "exec_delay": lcg.pick(EXEC_DELAYS),
+        "seed": lcg.below(1 << 30),
+        "arrive": arrive,
+        "stop": stop,
+    }
+
+
 def build_scenarios():
     lcg = Lcg(GENERATOR_SEED)
     scenarios = []
-    for index in range(NUM_SCENARIOS):
-        stages = (1, 2, 3)[index % 3]
-        # One node per scenario. Upstream's Rust allocator breaks ties between equal nodes in HashMap order, which
-        # differs from one process to the next (the same spec then places a worker on another node). With one node
-        # there is nothing to break, so every run gives the same placement and the same transcript.
-        node_cpus = [lcg.pick(NODE_CPUS)]
-        if index == 0:
-            total_input = 0
-        elif index == 1:
-            total_input = 1
-        else:
-            total_input = 2 + lcg.below(39)
-        batch = [lcg.pick(BATCHES) for _ in range(stages)]
-        steal = index % 2
-        # Stealing needs an idle actor and a donor with two used slots, so stealing scenarios use several slots and
-        # several actors per stage (the catalogue is drawn so that both kinds occur for each stage count).
-        slots = [lcg.pick([2, 3]) if steal else lcg.pick(SLOTS) for _ in range(stages)]
-        # Every stage has a fixed number of workers. Upstream's autoscaler sums its measurements in Rust HashMap order,
-        # so an autoscaled count can differ from one process to the next (a stage got 32 actors in one run and none
-        # in another, on the same spec). A fixed count makes the autoscaler's answer the requested one. The
-        # autoscaler still runs on the rate limit, and each result is applied as upstream does.
-        fixed = []
-        for _ in range(stages):
-            fixed.append((2 + lcg.below(2)) if steal else (1 + lcg.below(3)))
-        cpus = [lcg.pick(CPUS_TENTHS) for _ in range(stages)]
-        # _verify_enough_resources: each stage needs cpus * (num_workers or 1) CPUs (tenths here).
-        needed_tenths = sum(c * (w if w is not None else 1) for c, w in zip(cpus, fixed))
-        spare_tenths = 40 if steal else 0  # room for an autoscaled stage to grow
-        while sum(node_cpus) * 10 < needed_tenths + spare_tenths:
-            node_cpus[0] += 4
-        restart_case = index % 12 == 5
-        if restart_case:
-            # worker_max_lifetime_m is one minute and a round is one second: the pipeline must run for more than a
-            # minute with an actor that is ready, so the restart path (remove + add of the same group) is taken.
-            total_input = 60
-            batch = [1] * stages
-            fixed = [1] * stages
-        scenarios.append({
-            "index": index,
-            "stages": stages,
-            "node_cpus": node_cpus,
-            "input": total_input,
-            "batch": batch,
-            "slots": slots,
-            "fixed": fixed,
-            "cpus10": cpus,
-            "window_ms": lcg.pick(WINDOWS_MS),
-            "min_points": lcg.pick([1, 5]),
-            "interval_ms": lcg.pick(INTERVALS_MS),
-            "mult_pct": lcg.pick(MULTIPLIERS_PCT),
-            "lower": lcg.pick(LOWER_BOUNDS),
-            "steal": steal,
-            "poll": lcg.pick(POLLS),
-            "lifetime_m": 1 if restart_case else 0,
-            "restart_m": 1,
-            "return_last": 0 if index % 4 == 3 else 1,
-            "latency": 3 if restart_case else lcg.pick(LATENCIES),
-            "dt_ms": 1000 if restart_case else (lcg.pick([250, 500, 1000]) if steal else lcg.pick(DT_MS)),
-            "exec_delay": lcg.pick(EXEC_DELAYS),
-            "seed": lcg.below(1 << 30),
-        })
+    for kind, number in CATALOGUE:
+        for _ in range(number):
+            scenarios.append(make_scenario(len(scenarios), kind, lcg))
     return scenarios
 
 
 def header_line(sc):
+    arrive = ",".join("%d:%d" % (arrival_round, items) for arrival_round, items in sc["arrive"]) or "-"
+    stop = "-" if sc["stop"] is None else str(sc["stop"])
     return ("scenario %d stages=%d nodes=%s input=%d batch=%s slots=%s fixed=%s cpus10=%s window_ms=%d "
             "min_points=%d interval_ms=%d mult_pct=%d lower=%d steal=%d poll=%d lifetime_m=%d restart_m=%d "
-            "return_last=%d latency=%d dt_ms=%d exec_delay=%d seed=%d") % (
+            "return_last=%d latency=%d dt_ms=%d exec_delay=%d seed=%d mode=%s sink=%d arrive=%s stop=%s") % (
         sc["index"], sc["stages"], ",".join(str(c) for c in sc["node_cpus"]), sc["input"],
         ",".join(str(b) for b in sc["batch"]), ",".join(str(s) for s in sc["slots"]),
-        ",".join("-" if w is None else str(w) for w in sc["fixed"]),
-        ",".join(str(c) for c in sc["cpus10"]), sc["window_ms"], sc["min_points"], sc["interval_ms"],
-        sc["mult_pct"], sc["lower"], sc["steal"], sc["poll"], sc["lifetime_m"], sc["restart_m"],
-        sc["return_last"], sc["latency"], sc["dt_ms"], sc["exec_delay"], sc["seed"])
+        ",".join(str(w) for w in sc["fixed"]), ",".join(str(c) for c in sc["cpus10"]), sc["window_ms"],
+        sc["min_points"], sc["interval_ms"], sc["mult_pct"], sc["lower"], sc["steal"], sc["poll"],
+        sc["lifetime_m"], sc["restart_m"], sc["return_last"], sc["latency"], sc["dt_ms"], sc["exec_delay"],
+        sc["seed"], sc["mode"], sc["sink"], arrive, stop)
 
 
 class _StageBase(specs.Stage):
@@ -631,6 +750,7 @@ def build_pipeline(sc):
     cluster = resources.ClusterResources(nodes=cluster_nodes)
 
     config = specs.PipelineConfig(
+        execution_mode=specs.ExecutionMode.SERVING if sc["mode"] == "serving" else specs.ExecutionMode.STREAMING,
         enable_work_stealing=bool(sc["steal"]),
         max_tasks_to_poll_per_chunk=sc["poll"],
         return_last_stage_outputs=bool(sc["return_last"]),
@@ -658,7 +778,9 @@ def build_pipeline(sc):
             reset_workers_on_failure=False,
         )
         stage_specs.append(spec.override_with_pipeline_params(config))
-    pipeline = specs.PipelineSpec(input_data=list(range(1, sc["input"] + 1)), stages=stage_specs, config=config)
+    serving_queues = specs.ServingQueues(source=FakeSource(), sink=FakeSink()) if sc["sink"] else None
+    pipeline = specs.PipelineSpec(input_data=list(range(1, sc["input"] + 1)), stages=stage_specs, config=config,
+                                  serving_queues=serving_queues)
     return pipeline, cluster
 
 
@@ -667,6 +789,8 @@ def run_scenario(sc, line_hits, arc_hits, code_set):
     SimClock.now = 0.0
     random.seed(sc["seed"])
     ROUND_LINES.clear()
+    SERVING.reset(sc)
+    SERVING.push_round(-1)
     pipeline, cluster = build_pipeline(sc)
 
     previous = {"line": None}
@@ -688,22 +812,35 @@ def run_scenario(sc, line_hits, arc_hits, code_set):
             previous["line"] = None
         return local_tracer
 
+    error = None
+    outputs = None
     sys.settrace(tracer)
     try:
         outputs = streaming.run_pipeline(pipeline, cluster)
+    except AssertionError:
+        # Only the SERVING assert without serving_queues (streaming.py line 699) is expected to raise.
+        if not (sc["mode"] == "serving" and not sc["sink"]):
+            raise
+        error = "assert"
+        count("serving_error")
     finally:
         sys.settrace(None)
     hooks = STORE.round
-    if outputs is None:
-        returned = "returned=0 outputs=-"
+    if error is not None:
+        tail = "end hooks=%d error=%s" % (hooks, error)
     else:
-        ids = ",".join(str(ref.id) for ref in outputs) if outputs else "-"
-        returned = "returned=1 outputs=%s" % ids
-    lines = [header_line(sc)] + ROUND_LINES + ["end hooks=%d %s" % (hooks, returned)]
-    return lines
+        if sc["mode"] == "serving" and not SERVING.stopped:
+            raise GeneratorError("scenario %d: the serving loop ended without the stop item" % sc["index"])
+        if outputs is None:
+            returned = "returned=0 outputs=-"
+        else:
+            ids = ",".join(str(ref.id) for ref in outputs) if outputs else "-"
+            returned = "returned=1 outputs=%s" % ids
+        tail = "end hooks=%d %s sunk=%d stopped=%d" % (hooks, returned, SERVING.sunk, int(SERVING.stopped))
+    return [header_line(sc)] + ROUND_LINES + [tail]
 
 
-def install_fakes(counters):
+def install_fakes():
     ray.put = fake_put
     ray.get = fake_get
     ray.wait = fake_wait
@@ -719,14 +856,11 @@ def install_fakes(counters):
     streaming.Gauge = FakeGauge
     streaming.monitoring.PipelineMonitor = FakeMonitor
     streaming.concurrent = SimpleNamespace(futures=SimpleNamespace(ThreadPoolExecutor=FakeJobFuturesExecutor))
-    instrument(counters)
+    instrument()
 
 
-def instrument(counters):
+def instrument():
     """Wraps upstream methods to count events. Each wrapper calls the original unchanged."""
-
-    def count(name):
-        counters[name] = counters.get(name, 0) + 1
 
     original_apply = streaming.Autoscaler.apply_autoscale_result_if_ready
 
@@ -787,12 +921,10 @@ def run_pipeline_code_objects():
     return codes
 
 
-def check_coverage(line_hits, arc_hits, code_set, counters):
+def check_coverage(line_hits, arc_hits, code_set):
     """Every statement of run_pipeline (and its comprehensions) must be reached, except the lines listed below.
-    A branch that the loop takes is a statement on that branch, so this also checks the branches. Not reached on
-    purpose: SERVING (698-709, 723-727, 800-801), the monitor's log body (687-689, PipelineMonitor is a no-op) and the
-    unreachable elif at 778."""
-    run_code = streaming.run_pipeline.__code__
+    Not reached on purpose: the monitor's log body (687-689, PipelineMonitor is a no-op) and the unreachable elif at
+    778. The SERVING branches (697-709, 723-727, 799-801) are reached by the serving scenarios."""
     statement_lines = set()
     for code in code_set:
         statement_lines.update(line for _, line in dis.findlinestarts(code))
@@ -801,38 +933,34 @@ def check_coverage(line_hits, arc_hits, code_set, counters):
         text = source.read().splitlines()
     unexpected = []
     for line in unreached:
-        allowed = (698 <= line <= 709) or (723 <= line <= 727) or line in (800, 801) or line == 778 \
-            or (687 <= line <= 689)
+        allowed = (687 <= line <= 689) or line == 778
         if not allowed:
             unexpected.append((line, text[line - 1].strip()))
     print("run_pipeline: %d statement lines, %d reached, not reached: %s"
           % (len(statement_lines), len(statement_lines & line_hits),
              ", ".join(str(line) for line in unreached)), file=sys.stderr)
     print("arcs reached inside run_pipeline: %d" % len(arc_hits - {(None, None)}), file=sys.stderr)
-    print("counters: " + ", ".join("%s=%d" % (k, v) for k, v in sorted(counters.items())), file=sys.stderr)
+    print("counters: " + ", ".join("%s=%d" % (k, v) for k, v in sorted(COUNTERS.items())), file=sys.stderr)
     if unexpected:
         raise GeneratorError("statements not reached: " + "; ".join("%d %s" % item for item in unexpected))
-    missing = [name for name in REQUIRED_COUNTERS if counters.get(name, 0) == 0]
+    missing = [name for name in REQUIRED_COUNTERS if COUNTERS.get(name, 0) == 0]
     if missing:
         raise GeneratorError("fixture did not reach: " + ", ".join(missing))
-    del run_code
 
 
 def main():
     if importlib_version() != EXPECTED_UPSTREAM_VERSION:
         raise GeneratorError("expected cosmos-xenna %s, found %s" % (EXPECTED_UPSTREAM_VERSION,
                                                                     importlib_version()))
-    counters = {}
-    install_fakes(counters)
+    install_fakes()
     code_set = run_pipeline_code_objects()
     line_hits = set()
     arc_hits = set()
     all_lines = []
     scenarios = build_scenarios()
     for sc in scenarios:
-        lines = run_scenario(sc, line_hits, arc_hits, code_set)
-        all_lines.extend(lines)
-    check_coverage(line_hits, arc_hits, code_set, counters)
+        all_lines.extend(run_scenario(sc, line_hits, arc_hits, code_set))
+    check_coverage(line_hits, arc_hits, code_set)
     print("scenarios: %d" % len(scenarios), file=sys.stderr)
     sys.stdout.write("\n".join(all_lines) + "\n")
 
