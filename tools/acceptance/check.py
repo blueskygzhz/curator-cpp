@@ -182,6 +182,17 @@ def cluster_modify():
     return cluster_compare("modify")
 
 
+@gate("cluster.recovery", "loop path recovers a stage actor killed mid-file; output stays exact", optional="cluster")
+def cluster_recovery():
+    host = os.environ.get("CURATOR_CLUSTER")
+    if not host:
+        return "FAIL", "set --cluster HOST:PORT"
+    code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
+                     str(RAYAPI / "curator-ray-api"), host], timeout=1500)
+    summary = [l for l in out.splitlines() if l.startswith("killed=")]
+    return ("PASS", summary[-1] if summary else "") if code == 0 else ("FAIL", out[-300:])
+
+
 @gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
 def cluster_wide():
     return cluster_compare("wide")
