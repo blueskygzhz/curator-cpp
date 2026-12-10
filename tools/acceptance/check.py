@@ -207,7 +207,11 @@ def actor_death_gate(policy):
         code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
                          str(RAYAPI / "curator-ray-api"), host, "--actor-death", policy], timeout=1500)
         summary = [l for l in out.splitlines() if l.startswith("policy=")]
-        return ("PASS", summary[-1] if summary else "") if code == 0 else ("FAIL", out[-300:])
+        # Keep the per-check lines: a bare "driver exit" is not enough to see which check failed.
+        failed = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        if code == 0:
+            return "PASS", summary[-1] if summary else ""
+        return "FAIL", ("; ".join(failed) + " | " + (summary[-1] if summary else out[-200:]))
     return check
 
 

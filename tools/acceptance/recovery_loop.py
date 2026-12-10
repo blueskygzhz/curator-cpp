@@ -67,7 +67,7 @@ def main():
                              "--input-dir", str(inp), "--output-dir", str(out_dir), "--pipeline", str(pipe),
                              "--files-per-partition", "1", "--stall-timeout-s", "120"],
                             stdout=log, stderr=subprocess.STDOUT, env=env)
-    t0, seen, killed, killed_pid = time.time(), None, None, None
+    t0, seen, killed, killed_pid, killed_while_running = time.time(), None, None, None, False
     while proc.poll() is None and time.time() - t0 < 900:
         if killed is None:
             alive = [a for a in list_actors(limit=500, detail=True)
@@ -76,6 +76,9 @@ def main():
                 seen = seen or time.time()
                 if time.time() - seen > 12:
                     killed_pid = alive[0].pid
+                    # Record whether the driver was still running at the kill: a kill after the driver
+                    # already exited proves nothing about the fail policy.
+                    killed_while_running = proc.poll() is None
                     os.kill(killed_pid, signal.SIGKILL)
                     killed = alive[0].name
         time.sleep(0.5)
@@ -92,6 +95,7 @@ def main():
     if policy == "fail":
         checks = {
             "killed a live actor": killed is not None,
+            "killed while driver running": killed_while_running,
             "driver did not hang": not hung,
             "driver exit non-zero": proc.returncode != 0 and not hung,
             "error names stage and actor": f"{STAGE_POOL}: actor " in text and DEATH_TEXT in text,
@@ -110,7 +114,7 @@ def main():
         }
     for name, ok in checks.items():
         print(("PASS" if ok else "FAIL"), name)
-    print(f"policy={policy} killed={killed} pid={killed_pid} driver_exit={proc.returncode} hung={hung} "
+    print(f"policy={policy} killed={killed} pid={killed_pid} running_at_kill={killed_while_running} driver_exit={proc.returncode} hung={hung} "
           f"lost_events={lost} resubmitted={resubmitted} gave_up={gave_up}")
     for line in text.splitlines():
         if STAGE_POOL in line or NON_UPSTREAM_TEXT in line or "curator-ray-api:" in line:
