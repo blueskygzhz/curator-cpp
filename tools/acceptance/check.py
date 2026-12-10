@@ -232,6 +232,15 @@ def cluster_job():
     return "PASS", "local and upload: 4/4 partitions byte-identical"
 
 
+@gate("gpu.loop", "GPU stages run on the loop executor, verified on GPU hardware (OPEN without a GPU)")
+def gpu_loop():
+    present = subprocess.run(["sh", "-c", "command -v nvidia-smi >/dev/null && nvidia-smi -L"],
+                             capture_output=True, text=True)
+    if not present.stdout.strip():
+        return "OPEN", "no GPU on this host (nvidia-smi absent); loop rejects GPU stages explicitly (exit 2)"
+    return "OPEN", "GPU present but the loop GPU placement test is not written yet"
+
+
 @gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
 def cluster_wide():
     return cluster_compare("wide")
