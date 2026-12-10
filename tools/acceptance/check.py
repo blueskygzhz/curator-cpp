@@ -116,6 +116,11 @@ GATES.append({"name": "fixture.actor_pool", "description": "ActorPool scheduling
                                  "tests/fixtures/cosmos_actor_pool_fixture.txt", to_stdout=True), "optional": None})
 
 
+GATES.append({"name": "fixture.pipeline_loop", "description": "streaming run_pipeline loop fixture reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.pipeline_loop", "tools/fixtures/cosmos_pipeline_loop/gen_fixture.py",
+                                 "tests/fixtures/cosmos_pipeline_loop_fixture.txt", to_stdout=True), "optional": None})
+
+
 @gate("actor_pool.pending", "5.3c: pending/node-setup state machine is ported (num_actors, add_actor_to_create)")
 def actor_pool_pending():
     text = (ROOT / "include/curator/third_party/cosmos_xenna/ray_utils/actor_pool.h").read_text(encoding="utf-8")
