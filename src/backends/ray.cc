@@ -12,6 +12,7 @@
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/registry.h"
 #include "curator/stages/text/io/jsonl.h"
+#include "curator/third_party/cosmos_xenna/pipelines/private/batch.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
 
 #include <ray/api.h>
@@ -826,19 +827,22 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     return final_outputs;
 }
 
-// The kStreamingLoop path. The ported streaming loop (run_pipeline, streaming_loop.h) schedules one pool per stage,
-// and the autoscaler sizes the pools; RayActorRuntime makes the Ray calls. Each stage is a pool with a fixed
-// num_workers, one actor per worker. The pool's tasks are single samples and each sample is cut into batch_size
-// chunks inside process_data, the same cut the actor-pool path makes. Outputs are ordered by their input key, so
-// the result is in input order whatever order the loop finishes them in.
+// The kStreamingLoop path. The ported cosmos-xenna run_pipeline schedules one pool per stage: the STREAMING loop
+// (streaming_loop.h) when execution_mode is streaming, the BATCH loop (batch.h) when it is batch. Each stage is a pool
+// with a fixed num_workers, one actor per worker; the autoscaler sizes the pools (STREAMING only), and RayActorRuntime
+// makes the Ray calls. The pool's tasks are single samples and each sample is cut into batch_size chunks inside
+// process_data, the same cut the actor-pool path makes. Outputs are ordered by their input key, so the result is in
+// input order whatever order the loop finishes them in.
 std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StagePlan>& plans,
                                                         const std::vector<std::string>& batches,
                                                         std::vector<StageRunStats>* stats) {
     namespace streaming = cosmos_xenna::pipelines::streaming;
+    namespace batch = cosmos_xenna::pipelines::batch;
     namespace private_ = cosmos_xenna::pipelines::private_;
     namespace scheduling = cosmos_xenna::scheduling;
-    if (pipeline_.execution_mode != ExecutionMode::kStreaming) {
-        throw std::invalid_argument("--executor loop runs STREAMING pipelines only; the config selects batch mode");
+    const bool batch_mode = pipeline_.execution_mode == ExecutionMode::kBatch;
+    if (options_.verbose) {
+        std::cerr << "curator-ray-api: loop execution mode " << (batch_mode ? "BATCH" : "STREAMING") << "\n";
     }
     if (options_.cluster_cpus <= 0) {
         throw std::invalid_argument(
@@ -853,12 +857,15 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
 
     // The scheduler's config (the upstream PipelineConfig fields the loop reads).
     private_::PipelineConfig config;
-    config.execution_mode = private_::ExecutionMode::kStreaming;
+    config.execution_mode = batch_mode ? private_::ExecutionMode::kBatch : private_::ExecutionMode::kStreaming;
     config.ignore_failures = pipeline_.ignore_failures;
     config.return_last_stage_outputs = true;
     config.cpu_allocation_percentage = pipeline_.cpu_allocation_percentage;
-    config.has_mode_specific = true;
-    config.mode_specific.autoscale_interval_s = pipeline_.autoscale_interval_s;
+    if (!batch_mode) {
+        // mode_specific is the STREAMING block; the BATCH loop does not read it (batch.py).
+        config.has_mode_specific = true;
+        config.mode_specific.autoscale_interval_s = pipeline_.autoscale_interval_s;
+    }
 
     streaming::AutoscalerPipelineSpec pipeline_spec;
     pipeline_spec.config = config;
@@ -931,14 +938,21 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
     scheduling::WorkerAllocator allocator(cluster);
 
     RayActorRuntime runtime(actor_specs, options_.stall_timeout_s);
-    streaming::PyRandom rng;
     streaming::LoopPipelineSpec loop;
     loop.pipeline = pipeline_spec;
     for (std::size_t i = 0; i < batches.size(); ++i) {
         loop.input_data.push_back(runtime.put_sample(std::vector<std::size_t>(1, i), batches[i]));
     }
-    const streaming::PipelineResult result =
-        streaming::run_pipeline(loop, cluster, allocator, runtime, rng);
+    streaming::PipelineResult result;
+    if (batch_mode) {
+        batch::BatchPipelineSpec batch_spec;
+        batch_spec.pipeline = loop.pipeline;
+        batch_spec.input_data = loop.input_data;
+        result = batch::run_pipeline(batch_spec, cluster, allocator, runtime);
+    } else {
+        streaming::PyRandom rng;
+        result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng);
+    }
 
     // The loop hands back the last stage's samples in whatever order they finished. Put them in input order.
     std::vector<cosmos_xenna::ray_utils::ObjectHandle> ordered = result.outputs;

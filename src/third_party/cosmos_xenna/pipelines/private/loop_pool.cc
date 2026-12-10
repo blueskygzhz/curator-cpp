@@ -1,0 +1,96 @@
+#include "curator/third_party/cosmos_xenna/pipelines/private/loop_pool.h"
+
+#include <algorithm>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace curator {
+namespace cosmos_xenna {
+namespace pipelines {
+namespace streaming {
+
+ray_utils::PoolParams stage_pool_params(const private_::PipelineConfig& config, const PipelineStageSpec& stage) {
+    // actor_pool.PoolParams (line 617): the work-stealing and polling settings of the config.
+    ray_utils::PoolParams pool_params;
+    pool_params.enable_work_stealing = config.enable_work_stealing;
+    pool_params.max_tasks_to_poll_per_chunk = config.max_tasks_to_poll_per_chunk;
+    // stage.Params (specs.py 555-575): the lifetime, restart and setup-failure settings of the stage.
+    pool_params.worker_max_lifetime_m = stage.spec.worker_max_lifetime_m;
+    pool_params.worker_restart_interval_m = stage.spec.worker_restart_interval_m;
+    pool_params.has_max_setup_failure_percentage = stage.spec.has_max_setup_failure_percentage;
+    pool_params.max_setup_failure_percentage = stage.spec.max_setup_failure_percentage;
+    return pool_params;
+}
+
+LoopPool::LoopPool(ray_utils::ActorPool& pool, scheduling::WorkerAllocator& allocator)
+    : pool_(pool), allocator_(allocator) {
+    pool_.set_worker_group_observer(this);
+}
+
+LoopPool::~LoopPool() { pool_.set_worker_group_observer(nullptr); }
+
+const std::string& LoopPool::name() const { return pool_.name(); }
+
+std::size_t LoopPool::slots_per_actor() const { return pool_.slots_per_actor(); }
+
+void LoopPool::set_num_slots_per_actor(std::size_t target) { pool_.set_num_slots_per_actor(target); }
+
+void LoopPool::add_actor_to_create(const scheduling::WorkerGroup& worker) {
+    ray_utils::WorkerGroupSpec spec;
+    spec.id = worker.id;
+    for (const scheduling::WorkerResources& allocation : worker.allocations) {
+        spec.allocation_nodes.push_back(allocation.node);
+    }
+    // A non-SPMD group has one actor; its id and node are set when the pool creates it.
+    spec.actors.push_back(ray_utils::ActorSpec());
+    requested_[worker.id] = worker;
+    pool_.add_actor_to_create(spec);
+}
+
+void LoopPool::add_actor_to_delete(const scheduling::WorkerGroup& worker) { pool_.add_actor_to_delete(worker.id); }
+
+void LoopPool::delete_worker_groups() { pool_.delete_worker_groups(); }
+
+void LoopPool::update() { pool_.update(); }
+
+void LoopPool::stop() {
+    std::vector<std::string> ids;
+    for (const ray_utils::WorkerGroup& group : pool_.worker_groups()) {
+        ids.push_back(group.id());
+    }
+    for (const std::string& id : ids) {
+        pool_.delete_worker_group(id);
+    }
+}
+
+void LoopPool::on_worker_group_added(const ray_utils::WorkerGroupSpec& spec) {
+    const std::map<std::string, scheduling::WorkerGroup>::const_iterator it = requested_.find(spec.id);
+    if (it == requested_.end()) {
+        throw std::logic_error("worker group " + spec.id + " was not requested through the loop pool");
+    }
+    allocator_.add_worker(it->second);
+}
+
+void LoopPool::on_worker_group_removed(const std::string& worker_group_id) {
+    allocator_.remove_worker(worker_group_id);
+}
+
+std::vector<Task> pop_all_completed_tasks(ray_utils::ActorPool& pool) {
+    // pool.pop_completed_task takes the head of completed_tasks (the oldest); reversing gives the order of
+    // pop_all_deque_elements, which pops from the right.
+    std::vector<Task> front_first;
+    Task task;
+    while (pool.pop_completed_task(&task)) {
+        front_first.push_back(task);
+    }
+    std::reverse(front_first.begin(), front_first.end());
+    return front_first;
+}
+
+}  // namespace streaming
+}  // namespace pipelines
+}  // namespace cosmos_xenna
+}  // namespace curator

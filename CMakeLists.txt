@@ -66,6 +66,8 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_autoscaler.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_loop.cc
+    src/third_party/cosmos_xenna/pipelines/private/loop_pool.cc
+    src/third_party/cosmos_xenna/pipelines/private/batch.cc
     src/third_party/cosmos_xenna/ray_utils/actor_pool.cc
     src/third_party/cosmos_xenna/ray_utils/stage_worker.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
@@ -200,6 +202,10 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-pipeline-loop-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_pipeline_loop COMMAND curator-cosmos-xenna-pipeline-loop-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_pipeline_loop_fixture.txt")
+    add_executable(curator-cosmos-xenna-batch-tests tests/cosmos_xenna_batch_test.cc)
+    target_link_libraries(curator-cosmos-xenna-batch-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_batch COMMAND curator-cosmos-xenna-batch-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_batch_fixture.txt")
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"

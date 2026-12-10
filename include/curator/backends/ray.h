@@ -28,8 +28,9 @@ namespace curator {
 
 // Which scheduler run_pipeline uses.
 //   kStageActorPools (default): one actor pool per stage, fed by the driver in STREAMING or BATCH order.
-//   kStreamingLoop (--executor loop): the ported cosmos-xenna streaming loop (pipelines/private/streaming_loop.h)
-//     schedules the pools, and its autoscaler sizes them. STREAMING only; it needs cluster_cpus.
+//   kStreamingLoop (--executor loop): the ported cosmos-xenna run_pipeline schedules the pools, and its autoscaler sizes
+//     them. execution_mode selects the loop: STREAMING runs the streaming loop (streaming_loop.h, with the autoscaler),
+//     BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus.
 enum class RayExecutionPath { kStageActorPools, kStreamingLoop };
 
 struct RayExecutorOptions {

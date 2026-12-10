@@ -100,6 +100,8 @@ else()
     # pipelines/private/streaming_loop.cc. Only the driver needs it.
     set(CURATOR_RAY_LOOP_SOURCES
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_loop.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/loop_pool.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/batch.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_autoscaler.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/ray_utils/actor_pool.cc"

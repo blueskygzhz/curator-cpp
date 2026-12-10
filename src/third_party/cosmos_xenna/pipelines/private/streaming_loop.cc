@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "curator/third_party/cosmos_xenna/pipelines/private/loop_pool.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/specs.h"
 #include "curator/third_party/cosmos_xenna/utils/approx.h"
 
@@ -30,95 +31,6 @@ std::string format_double(double value) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%g", value);
     return buf;
-}
-
-// The pool as the loop uses it: the scheduling pool, plus the calls upstream makes on the shared allocator inside
-// the pool. The observer is registered for the lifetime of this object.
-class LoopPool : public ActorPoolInterface, private ray_utils::WorkerGroupObserver {
-public:
-    LoopPool(ray_utils::ActorPool& pool, scheduling::WorkerAllocator& allocator)
-        : pool_(pool), allocator_(allocator) {
-        pool_.set_worker_group_observer(this);
-    }
-
-    ~LoopPool() override { pool_.set_worker_group_observer(nullptr); }
-
-    LoopPool(const LoopPool&) = delete;
-    LoopPool& operator=(const LoopPool&) = delete;
-
-    // ActorPoolInterface (what the autoscaler reads and calls).
-    const std::string& name() const override { return pool_.name(); }
-    std::size_t slots_per_actor() const override { return pool_.slots_per_actor(); }
-    void set_num_slots_per_actor(std::size_t target) override { pool_.set_num_slots_per_actor(target); }
-
-    // ActorPool.add_actor_to_create(worker) (actor_pool.py 630-631). The group is kept by id: the allocator needs
-    // the full WorkerGroup, which the pool does not store, when the pool adds the group in update().
-    void add_actor_to_create(const scheduling::WorkerGroup& worker) override {
-        ray_utils::WorkerGroupSpec spec;
-        spec.id = worker.id;
-        for (const scheduling::WorkerResources& allocation : worker.allocations) {
-            spec.allocation_nodes.push_back(allocation.node);
-        }
-        // A non-SPMD group has one actor; its id and node are set when the pool creates it.
-        spec.actors.push_back(ray_utils::ActorSpec());
-        requested_[worker.id] = worker;
-        pool_.add_actor_to_create(spec);
-    }
-
-    // ActorPool.add_actor_to_delete(worker) (actor_pool.py 627-628).
-    void add_actor_to_delete(const scheduling::WorkerGroup& worker) override {
-        pool_.add_actor_to_delete(worker.id);
-    }
-
-    // ActorPool.delete_worker_groups() (streaming.py line 669).
-    void delete_worker_groups() { pool_.delete_worker_groups(); }
-    // ActorPool.update() (streaming.py line 674).
-    void update() { pool_.update(); }
-
-    // ActorPool.stop() (actor_pool.py 1496-1526). Every worker group is deleted in insertion order: the actors are
-    // killed and the allocator releases the group (through the observer). The queues and the used slots are
-    // already empty at the call site (line 812 runs only when has_work_or_completed() is false), so there is
-    // nothing else to clear, and the queued creations and deletions are never read again.
-    void stop() {
-        std::vector<std::string> ids;
-        for (const ray_utils::WorkerGroup& group : pool_.worker_groups()) {
-            ids.push_back(group.id());
-        }
-        for (const std::string& id : ids) {
-            pool_.delete_worker_group(id);
-        }
-    }
-
-private:
-    // ActorPool._add_worker_group: self._allocator.add_worker(worker) (actor_pool.py line 787).
-    void on_worker_group_added(const ray_utils::WorkerGroupSpec& spec) override {
-        const std::map<std::string, scheduling::WorkerGroup>::const_iterator it = requested_.find(spec.id);
-        if (it == requested_.end()) {
-            throw std::logic_error("worker group " + spec.id + " was not requested through the loop pool");
-        }
-        allocator_.add_worker(it->second);
-    }
-
-    // ActorPool._delete_worker_group: self._allocator.remove_worker(id) (actor_pool.py line 1108).
-    void on_worker_group_removed(const std::string& worker_group_id) override {
-        allocator_.remove_worker(worker_group_id);
-    }
-
-    ray_utils::ActorPool& pool_;
-    scheduling::WorkerAllocator& allocator_;
-    std::map<std::string, scheduling::WorkerGroup> requested_;
-};
-
-// The completed tasks of a pool, in the order upstream's pop_all_deque_elements returns them. It pops from the
-// right, so the last completed task comes first.
-std::vector<Task> pop_all_completed_tasks(ray_utils::ActorPool& pool) {
-    std::vector<Task> front_first;
-    Task task;
-    while (pool.pop_completed_task(&task)) {
-        front_first.push_back(task);
-    }
-    std::reverse(front_first.begin(), front_first.end());
-    return front_first;
 }
 
 // The task metadata of a pool (task_extra_data), in pop_all_deque_elements order, then cleared (line 684).
@@ -265,15 +177,8 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
         const private_::ActorPoolStageParams stage_params = private_::make_actor_pool_stage_params(
             config, stage.spec, static_cast<long long>(idx), static_cast<double>(stage.required_resources.gpus),
             static_cast<long long>(stage.stage_batch_size));
-        // actor_pool.PoolParams (line 617): the work-stealing and polling settings of the config.
-        ray_utils::PoolParams pool_params;
-        pool_params.enable_work_stealing = config.enable_work_stealing;
-        pool_params.max_tasks_to_poll_per_chunk = config.max_tasks_to_poll_per_chunk;
-        // stage.Params (specs.py 555-575): the lifetime, restart and setup-failure settings of the stage.
-        pool_params.worker_max_lifetime_m = stage.spec.worker_max_lifetime_m;
-        pool_params.worker_restart_interval_m = stage.spec.worker_restart_interval_m;
-        pool_params.has_max_setup_failure_percentage = stage.spec.has_max_setup_failure_percentage;
-        pool_params.max_setup_failure_percentage = stage.spec.max_setup_failure_percentage;
+        // actor_pool.PoolParams (line 617) and stage.Params (specs.py 555-575).
+        const ray_utils::PoolParams pool_params = stage_pool_params(config, stage);
         pools.emplace_back(new ray_utils::ActorPool(
             stage_params.name, static_cast<std::size_t>(stage.spec.slots_per_actor),
             static_cast<std::size_t>(stage.stage_batch_size), pool_params, runtime, clock));
