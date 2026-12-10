@@ -115,6 +115,7 @@ std::string directory_of(const std::string& path) {
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
+    std::string executor, worker_cpus;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -133,6 +134,8 @@ int main(int argc, char** argv) {
             else if (arg == "--cluster-cpus") cluster_cpus = value("--cluster-cpus");
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
             else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
+            else if (arg == "--executor") executor = value("--executor");
+            else if (arg == "--worker-cpus") worker_cpus = value("--worker-cpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
@@ -147,6 +150,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
+                "[--executor pools|loop] [--worker-cpus N] "
                 "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -177,6 +181,19 @@ int main(int argc, char** argv) {
             options.cluster_gpus = std::atof(cluster_gpus.c_str());
             if (options.cluster_gpus <= 0) {
                 throw std::invalid_argument("--cluster-gpus must be positive");
+            }
+        }
+        if (executor.empty() || executor == "pools") {
+            options.execution_path = curator::RayExecutionPath::kStageActorPools;
+        } else if (executor == "loop") {
+            options.execution_path = curator::RayExecutionPath::kStreamingLoop;
+        } else {
+            throw std::invalid_argument("--executor must be 'pools' (default) or 'loop'");
+        }
+        if (!worker_cpus.empty()) {
+            options.worker_cpus = std::atof(worker_cpus.c_str());
+            if (options.worker_cpus <= 0) {
+                throw std::invalid_argument("--worker-cpus must be positive");
             }
         }
         const curator::PipelineDescription description =

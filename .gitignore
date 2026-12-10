@@ -5,3 +5,6 @@
 __pycache__/
 *.pyc
 build-rayapi/
+
+# Rust oracle build output (tools/fixed_oracle)
+/tools/fixed_oracle/target/

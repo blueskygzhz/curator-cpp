@@ -26,7 +26,19 @@
 
 namespace curator {
 
+// Which scheduler run_pipeline uses.
+//   kStageActorPools (default): one actor pool per stage, fed by the driver in STREAMING or BATCH order.
+//   kStreamingLoop (--executor loop): the ported cosmos-xenna streaming loop (pipelines/private/streaming_loop.h)
+//     schedules the pools, and its autoscaler sizes them. STREAMING only; it needs cluster_cpus.
+enum class RayExecutionPath { kStageActorPools, kStreamingLoop };
+
 struct RayExecutorOptions {
+    // Scheduler of run_pipeline (see RayExecutionPath).
+    RayExecutionPath execution_path = RayExecutionPath::kStageActorPools;
+    // kStreamingLoop only: CPUs each non-barrier worker reserves, in the scheduler and on Ray. 0 keeps the stage's
+    // own cpus. Needed to run two 20-worker stages on a 32-CPU cluster, where the stages' default of 1 CPU each
+    // would be refused (40 > 30 usable CPUs, as upstream refuses it).
+    double worker_cpus = 0.0;
     // GCS address as host:port ("ray://" prefix is stripped; an empty address selects
     // libray_api local mode). When empty, RAY_ADDRESS is consulted; "auto" is rejected because
     // libray_api needs a literal address.
@@ -102,6 +114,11 @@ private:
     // Resolved pipeline knobs (options_.pipeline, or the Xenna defaults when no executor config
     // supplied them).
     const PipelineOptions& pipeline_options() const { return pipeline_; }
+
+    // The kStreamingLoop path of run_pipeline (see RayExecutionPath). Same inputs and outputs.
+    std::vector<std::string> run_pipeline_loop(const std::vector<StagePlan>& plans,
+                                               const std::vector<std::string>& batches,
+                                               std::vector<StageRunStats>* stats);
 
     RayExecutorOptions options_;
     PipelineOptions pipeline_;

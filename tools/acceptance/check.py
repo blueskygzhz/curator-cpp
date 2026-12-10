@@ -182,7 +182,7 @@ def cluster_modify():
     return cluster_compare("modify")
 
 
-@gate("cluster.wide", "Ray two-stage pipeline with 20+20 workers matches the reference", optional="cluster")
+@gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
 def cluster_wide():
     return cluster_compare("wide")
 
@@ -207,12 +207,15 @@ def cluster_compare(kind):
                    "--modifier", "newline-normalizer", "--input", str(inp / "part-0.jsonl"),
                    "--output-field", "id", "--output-field", "text"]
     else:
+        # 15+15 fits the 32-CPU single-node cluster (30 usable); 20+20 would be rejected by the resource check.
         pipeline = {"stages": [
             {"name": "wc", "class": "ScoreFilter", "config": {"filters": [
-                {"filter": "word-count", "min": 2, "score_field": "wc"}], "num_workers": 20}},
-            {"name": "len", "class": "TextLengthFilter", "config": {"min_length": 15, "num_workers": 20}}],
+                {"filter": "word-count", "min": 2, "score_field": "wc"}], "num_workers": 15}},
+            {"name": "len", "class": "TextLengthFilter", "config": {"min_length": 15, "num_workers": 15}}],
             "output": {"fields": ["id", "text", "wc"]}}
-        cli_cmd = None
+        cli_cmd = [str(BUILD / "curator-cpp"), "score-filter", "--filter", "word-count", "--min", "2",
+                   "--score-field", "wc", "--input", str(inp / "part-0.jsonl"),
+                   "--output-field", "id", "--output-field", "text", "--output-field", "wc"]
     pfile = work / "pipe.json"
     pfile.write_text(json.dumps(pipeline))
     out_dir = work / "ray"

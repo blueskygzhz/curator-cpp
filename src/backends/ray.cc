@@ -12,15 +12,18 @@
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/registry.h"
 #include "curator/stages/text/io/jsonl.h"
+#include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
 
 #include <ray/api.h>
 
+#include "ray_api/ray_actor_runtime.h"  // RayActorRuntime: the streaming loop's ActorRuntime on Ray
 #include "ray_api/stage_actor.h"  // StageActor: shared driver/worker declaration
 
 #include <algorithm>
 #include <cstdio>
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <cstdlib>
@@ -164,6 +167,19 @@ std::string printable(const std::string& text) {
 bool has_prefix(const std::string& text, const std::string& prefix) {
     return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
 }
+
+// The retry knobs each actor gets at construction, as the actor-pool path builds them.
+std::string retry_config_for(const StagePlan& plan, const PipelineOptions& options) {
+    return std::string("{\"num_setup_attempts\":") + std::to_string(stage_num_setup_attempts(plan, options)) +
+           ",\"num_run_attempts\":" + std::to_string(stage_num_run_attempts(plan, options)) +
+           ",\"ignore_failures\":" + (stage_ignore_failures(plan, options) ? "true" : "false") +
+           ",\"reset_workers_on_failure\":" +
+           (stage_reset_workers_on_failure(plan, options) ? "true" : "false") + "}";
+}
+
+// The streaming loop feeds a barrier stage in one task only once the whole input has arrived, and it cannot
+// count those samples up front. Any count the queue cannot reach before the upstream stage finishes works.
+constexpr long long kBarrierBatchSize = 1LL << 40;
 
 }  // namespace
 
@@ -345,6 +361,9 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     }
     if (!initialized_) {
         throw std::logic_error("RayExecutor::run_pipeline called before init()");
+    }
+    if (options_.execution_path == RayExecutionPath::kStreamingLoop) {
+        return run_pipeline_loop(plans, batches, stats);
     }
     // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
@@ -805,6 +824,156 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         *stats = std::move(collected);
     }
     return final_outputs;
+}
+
+// The kStreamingLoop path. The ported streaming loop (run_pipeline, streaming_loop.h) schedules one pool per stage,
+// and the autoscaler sizes the pools; RayActorRuntime makes the Ray calls. Each stage is a pool with a fixed
+// num_workers, one actor per worker. The pool's tasks are single samples and each sample is cut into batch_size
+// chunks inside process_data, the same cut the actor-pool path makes. Outputs are ordered by their input key, so
+// the result is in input order whatever order the loop finishes them in.
+std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StagePlan>& plans,
+                                                        const std::vector<std::string>& batches,
+                                                        std::vector<StageRunStats>* stats) {
+    namespace streaming = cosmos_xenna::pipelines::streaming;
+    namespace private_ = cosmos_xenna::pipelines::private_;
+    namespace scheduling = cosmos_xenna::scheduling;
+    if (pipeline_.execution_mode != ExecutionMode::kStreaming) {
+        throw std::invalid_argument("--executor loop runs STREAMING pipelines only; the config selects batch mode");
+    }
+    if (options_.cluster_cpus <= 0) {
+        throw std::invalid_argument(
+            "--executor loop needs --cluster-cpus: the scheduler sizes the pools from the declared CPUs");
+    }
+    for (const StagePlan& plan : plans) {
+        if (plan.resources.gpus > 0) {
+            throw std::invalid_argument(plan.name + " requests GPUs, which --executor loop does not place yet; "
+                                                    "use the default executor for GPU stages");
+        }
+    }
+
+    // The scheduler's config (the upstream PipelineConfig fields the loop reads).
+    private_::PipelineConfig config;
+    config.execution_mode = private_::ExecutionMode::kStreaming;
+    config.ignore_failures = pipeline_.ignore_failures;
+    config.return_last_stage_outputs = true;
+    config.cpu_allocation_percentage = pipeline_.cpu_allocation_percentage;
+    config.has_mode_specific = true;
+    config.mode_specific.autoscale_interval_s = pipeline_.autoscale_interval_s;
+
+    streaming::AutoscalerPipelineSpec pipeline_spec;
+    pipeline_spec.config = config;
+    std::vector<RayStageActorSpec> actor_specs;
+    for (std::size_t s = 0; s < plans.size(); ++s) {
+        const StagePlan& plan = plans[s];
+        // A barrier runs as one actor (it takes the whole input in one call), whatever its num_workers.
+        const long long workers = plan.barrier ? 1 : plan.num_workers;
+        if (workers < 1) {
+            throw std::invalid_argument(plan.name + ": stage has no workers");
+        }
+        const long long slots = plan.barrier ? 1 : stage_slots_per_actor(plan, pipeline_);
+        const double cpus = (!plan.barrier && options_.worker_cpus > 0) ? options_.worker_cpus : plan.resources.cpus;
+        const long long batch_size = plan.barrier ? kBarrierBatchSize : 1;
+
+        streaming::PipelineStageSpec stage;
+        stage.spec.stage_class_name = plan.class_name;
+        stage.spec.has_num_workers = true;
+        stage.spec.num_workers = workers;
+        stage.spec.has_slots_per_actor = true;
+        stage.spec.slots_per_actor = slots;
+        stage.spec.has_num_setup_attempts_python = true;
+        stage.spec.num_setup_attempts_python = stage_num_setup_attempts(plan, pipeline_);
+        stage.spec.has_num_run_attempts_python = true;
+        stage.spec.num_run_attempts_python = stage_num_run_attempts(plan, pipeline_);
+        stage.spec.has_ignore_failures = true;
+        stage.spec.ignore_failures = stage_ignore_failures(plan, pipeline_);
+        stage.spec.has_reset_workers_on_failure = true;
+        stage.spec.reset_workers_on_failure = stage_reset_workers_on_failure(plan, pipeline_);
+        stage.spec.has_worker_max_lifetime_m = true;
+        stage.spec.worker_max_lifetime_m = stage_worker_max_lifetime_m(plan, pipeline_);
+        stage.spec.has_worker_restart_interval_m = true;
+        stage.spec.worker_restart_interval_m = stage_worker_restart_interval_m(plan, pipeline_);
+        stage.spec.has_max_setup_failure_percentage = plan.has_max_setup_failure_percentage;
+        stage.spec.max_setup_failure_percentage = stage_max_setup_failure_percentage(plan, pipeline_);
+        stage.stage_batch_size = static_cast<std::size_t>(batch_size);
+        stage.required_resources = scheduling::Resources(static_cast<float>(cpus), 0.0f, false);
+        pipeline_spec.stages.push_back(stage);
+
+        RayStageActorSpec actor;
+        actor.pool_name = private_::make_actor_pool_stage_params(config, stage.spec, static_cast<long long>(s), 0.0,
+                                                                 batch_size)
+                              .name;
+        actor.class_name = plan.class_name;
+        actor.config_json = plan.config_json;
+        actor.retry_config_json = retry_config_for(plan, pipeline_);
+        actor.cpus = cpus;
+        actor.gpus = 0.0;
+        actor.has_runtime_env = actor_runtime_env(env_, plan.runtime_env_json, &actor.runtime_env);
+        actor.max_concurrency = slots;
+        actor.batch_size = plan.batch_size;
+        actor.barrier = plan.barrier;
+        actor.ignore_failures = stage_ignore_failures(plan, pipeline_);
+        actor_specs.push_back(actor);
+    }
+
+    // The cluster as the scheduler sees it: the declared CPUs split over node_count nodes, each node's share cut
+    // to an integer after cpu_allocation_percentage (upstream make_cluster_resources_for_ray_cluster).
+    std::map<std::string, scheduling::NodeResources> node_map;
+    const double per_node_cpus = options_.cluster_cpus / static_cast<double>(options_.node_count);
+    const double node_cpus =
+        static_cast<double>(static_cast<long long>(per_node_cpus * pipeline_.cpu_allocation_percentage));
+    for (long long n = 0; n < options_.node_count; ++n) {
+        const std::string name = "node-" + std::to_string(n);
+        node_map.emplace(name, scheduling::NodeResources(scheduling::FixedUtil::from_num(0.0),
+                                                         scheduling::FixedUtil::from_num(node_cpus),
+                                                         std::vector<scheduling::GpuResources>(), name));
+    }
+    const scheduling::ClusterResources cluster(std::move(node_map));
+    scheduling::WorkerAllocator allocator(cluster);
+
+    RayActorRuntime runtime(actor_specs, options_.stall_timeout_s);
+    streaming::PyRandom rng;
+    streaming::LoopPipelineSpec loop;
+    loop.pipeline = pipeline_spec;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        loop.input_data.push_back(runtime.put_sample(std::vector<std::size_t>(1, i), batches[i]));
+    }
+    const streaming::PipelineResult result =
+        streaming::run_pipeline(loop, cluster, allocator, runtime, rng);
+
+    // The loop hands back the last stage's samples in whatever order they finished. Put them in input order.
+    std::vector<cosmos_xenna::ray_utils::ObjectHandle> ordered = result.outputs;
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [&runtime](cosmos_xenna::ray_utils::ObjectHandle a, cosmos_xenna::ray_utils::ObjectHandle b) {
+                         return runtime.sample_key(a) < runtime.sample_key(b);
+                     });
+    std::vector<std::string> outputs;
+    outputs.reserve(ordered.size());
+    for (cosmos_xenna::ray_utils::ObjectHandle handle : ordered) {
+        outputs.push_back(runtime.sample_text(handle));
+    }
+
+    const std::vector<RayStageCounters>& counters = runtime.counters();
+    std::vector<StageRunStats> collected;
+    for (std::size_t s = 0; s < plans.size(); ++s) {
+        StageRunStats done;
+        done.name = plans[s].name;
+        done.num_workers = plans[s].barrier ? 1 : plans[s].num_workers;
+        done.batches_in = counters[s].tasks;
+        done.batches_out = counters[s].outputs;
+        done.failures = counters[s].failures;
+        collected.push_back(done);
+        if (options_.verbose) {
+            std::cerr << "curator-ray-api: loop stage " << s << " " << done.name << " (" << done.num_workers
+                      << " workers): " << counters[s].actors_created << " actors created, "
+                      << counters[s].actor_restarts << " actor replacements, " << counters[s].lost_calls
+                      << " lost calls, " << counters[s].worker_restarts << " worker restarts, " << done.batches_in
+                      << " tasks -> " << done.batches_out << " outputs, " << done.failures << " failures\n";
+        }
+    }
+    if (stats != nullptr) {
+        *stats = std::move(collected);
+    }
+    return outputs;
 }
 
 }  // namespace curator

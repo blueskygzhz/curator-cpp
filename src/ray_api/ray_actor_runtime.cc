@@ -1,0 +1,476 @@
+// RayActorRuntime: the cosmos_xenna ActorRuntime on the Ray C++ API. See ray_actor_runtime.h for the mapping
+// of each call and for the failure handling.
+
+#include "ray_actor_runtime.h"
+
+#include "curator/backends/pipeline_spec.h"
+#include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace curator {
+namespace {
+
+using cosmos_xenna::ray_utils::ActorHandle;
+using cosmos_xenna::ray_utils::ObjectHandle;
+using cosmos_xenna::ray_utils::TaskResult;
+using cosmos_xenna::ray_utils::TaskResultMetadata;
+
+// Exception text from libray_api can carry bytes of a freed buffer once an actor has died. Keep the message
+// readable in the log.
+std::string printable(const std::string& text) {
+    std::string out;
+    for (const char c : text) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        out.push_back((u >= 0x20 && u < 0x7f) || c == '\n' ? c : '?');
+    }
+    return out;
+}
+
+bool has_prefix(const std::string& text, const std::string& prefix) {
+    return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
+// Ray actor names take letters, digits, '_' and '-'; pool names contain spaces and dots.
+std::string actor_name_for(const std::string& worker_id, long long generation) {
+    std::string name;
+    for (const char c : worker_id) {
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+                           c == '-';
+        name.push_back(plain ? c : '_');
+    }
+    return name + "-g" + std::to_string(generation);
+}
+
+// Lexicographic order of sample keys: the input order of the run.
+bool key_less(const std::vector<std::size_t>& a, const std::vector<std::size_t>& b) { return a < b; }
+
+}  // namespace
+
+RayActorRuntime::RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s)
+    : stages_(std::move(stages)), stall_timeout_s_(stall_timeout_s), counters_(stages_.size()) {
+    if (!(stall_timeout_s_ > 0.0)) {
+        throw std::invalid_argument("stall timeout must be positive");
+    }
+}
+
+RayActorRuntime::~RayActorRuntime() {
+    for (auto& entry : actors_) {
+        try {
+            entry.second.handle.Kill();
+        } catch (const std::exception& error) {
+            std::cerr << "curator-ray-api: killing " << entry.first << " failed: " << printable(error.what()) << "\n";
+        } catch (...) {
+            std::cerr << "curator-ray-api: killing " << entry.first << " failed\n";
+        }
+    }
+}
+
+double RayActorRuntime::now() const { return cosmos_xenna::pipelines::streaming::monotonic_clock_seconds(); }
+
+RayActorRuntime::ObjectHandle RayActorRuntime::new_handle() { return next_handle_++; }
+
+ObjectHandle RayActorRuntime::put_sample(std::vector<std::size_t> key, std::string text) {
+    const ObjectHandle handle = new_handle();
+    samples_[handle] = Sample{std::move(key), std::move(text)};
+    return handle;
+}
+
+const std::string& RayActorRuntime::sample_text(ObjectHandle handle) const {
+    return samples_.at(handle).text;
+}
+
+const std::vector<std::size_t>& RayActorRuntime::sample_key(ObjectHandle handle) const {
+    return samples_.at(handle).key;
+}
+
+std::size_t RayActorRuntime::stage_of_worker(const std::string& worker_id) const {
+    // A worker id is "<pool name>-<n>" with n a decimal count. Pool names may themselves contain '-', so the
+    // match needs the whole remainder after the prefix to be digits.
+    for (std::size_t stage = 0; stage < stages_.size(); ++stage) {
+        const std::string prefix = stages_[stage].pool_name + "-";
+        if (!has_prefix(worker_id, prefix) || worker_id.size() == prefix.size()) {
+            continue;
+        }
+        const bool digits = std::all_of(worker_id.begin() + static_cast<std::ptrdiff_t>(prefix.size()),
+                                        worker_id.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (digits) {
+            return stage;
+        }
+    }
+    throw std::invalid_argument("no stage matches worker id " + worker_id);
+}
+
+ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std::string& worker_id,
+                                                    long long generation) {
+    const RayStageActorSpec& spec = stages_[stage];
+    auto creator = ray::Actor(StageActor::FactoryCreate);
+    creator.SetName(actor_name_for(worker_id, generation)).SetMaxRestarts(0);
+    if (spec.max_concurrency > 1) {
+        creator.SetMaxConcurrency(static_cast<int>(spec.max_concurrency));
+    }
+    // The stage's resources are the actor's, as in the actor-pool path and the scheduler's accounting.
+    creator.SetResource("CPU", spec.cpus);
+    if (spec.gpus > 0) {
+        creator.SetResource("GPU", spec.gpus);
+    }
+    if (spec.has_runtime_env) {
+        creator.SetRuntimeEnv(spec.runtime_env);
+    }
+    return creator.Remote(spec.class_name, spec.config_json, spec.retry_config_json);
+}
+
+ActorHandle RayActorRuntime::create_actor(const std::string& worker_id, const std::string& /*node*/) {
+    if (actors_.count(worker_id) != 0) {
+        throw std::logic_error("actor " + worker_id + " already exists");
+    }
+    const std::size_t stage = stage_of_worker(worker_id);
+    Actor actor;
+    actor.stage = stage;
+    actor.generation = 0;
+    actor.handle = spawn(stage, worker_id, 0);
+    actors_[worker_id] = actor;
+    const ActorHandle handle = new_handle();
+    actor_workers_[handle] = worker_id;
+    counters_[stage].actors_created += 1;
+    return handle;
+}
+
+void RayActorRuntime::replace_actor(const std::string& worker_id) {
+    Actor& actor = actors_.at(worker_id);
+    actor.handle.Kill();
+    actor.generation += 1;
+    actor.handle = spawn(actor.stage, worker_id, actor.generation);
+    counters_[actor.stage].actor_restarts += 1;
+}
+
+ObjectHandle RayActorRuntime::setup_on_node(ActorHandle actor) {
+    const std::string& worker_id = actor_workers_.at(actor);
+    Actor& state = actors_.at(worker_id);
+    Call call;
+    call.is_init = true;
+    call.stage = state.stage;
+    call.worker_id = worker_id;
+    call.generation = state.generation;
+    call.submitted_s = now();
+    call.ref = state.handle.Task(&StageActor::Init).Remote();
+    const ObjectHandle handle = new_handle();
+    calls_[handle] = std::move(call);
+    return handle;
+}
+
+ObjectHandle RayActorRuntime::setup(ActorHandle actor) {
+    // StageActor::Init builds and sets up the stage once; a second call returns at once.
+    return setup_on_node(actor);
+}
+
+void RayActorRuntime::get_setup(ObjectHandle setup_ref) {
+    Call& call = calls_.at(setup_ref);
+    while (!call.done) {
+        refresh({setup_ref});
+        if (!calls_.at(setup_ref).done) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    const std::string result = calls_.at(setup_ref).result;
+    calls_.erase(setup_ref);
+    if (has_prefix(result, "ERR\n")) {
+        throw std::runtime_error("stage setup failed: " + result.substr(4));
+    }
+}
+
+ObjectHandle RayActorRuntime::submit_chunk(Task* task, const std::string& worker_id, std::size_t stage,
+                                           std::string input, std::vector<std::size_t> key) {
+    Actor& actor = actors_.at(worker_id);
+    Call call;
+    call.stage = stage;
+    call.worker_id = worker_id;
+    call.key = std::move(key);
+    call.generation = actor.generation;
+    call.submitted_s = now();
+    call.input = std::move(input);
+    call.ref = actor.handle.Task(&StageActor::ProcessBatch).Remote(call.input);
+    const ObjectHandle handle = new_handle();
+    calls_[handle] = std::move(call);
+    task->calls.push_back(handle);
+    counters_[stage].calls += 1;
+    return handle;
+}
+
+ObjectHandle RayActorRuntime::process_data(const std::string& worker_id,
+                                           const std::vector<ObjectHandle>& data_refs) {
+    if (actors_.count(worker_id) == 0) {
+        throw std::logic_error("process_data on unknown actor " + worker_id);
+    }
+    const std::size_t stage = actors_.at(worker_id).stage;
+    const RayStageActorSpec& spec = stages_[stage];
+    Task task;
+    task.stage = stage;
+    task.worker_id = worker_id;
+    task.inputs = data_refs;
+    task.started_s = now();
+    counters_[stage].tasks += 1;
+
+    if (spec.barrier) {
+        // The whole input in one call, in input order (the ExactDuplicates barrier keeps the first record).
+        std::vector<ObjectHandle> ordered = data_refs;
+        std::stable_sort(ordered.begin(), ordered.end(), [this](ObjectHandle a, ObjectHandle b) {
+            return key_less(samples_.at(a).key, samples_.at(b).key);
+        });
+        std::string joined;
+        for (ObjectHandle ref : ordered) {
+            const std::string& text = samples_.at(ref).text;
+            joined += text;
+            if (!text.empty() && text.back() != '\n') {
+                joined.push_back('\n');
+            }
+        }
+        submit_chunk(&task, worker_id, stage, std::move(joined), std::vector<std::size_t>(1, 0));
+    } else {
+        for (ObjectHandle ref : data_refs) {
+            const Sample& sample = samples_.at(ref);
+            const std::vector<std::string> chunks = split_jsonl_batches(sample.text, spec.batch_size);
+            for (std::size_t j = 0; j < chunks.size(); ++j) {
+                std::vector<std::size_t> key = sample.key;
+                key.push_back(j);
+                submit_chunk(&task, worker_id, stage, chunks[j], std::move(key));
+            }
+        }
+    }
+    const ObjectHandle handle = new_handle();
+    tasks_[handle] = std::move(task);
+    return handle;
+}
+
+bool RayActorRuntime::cancel_task(const std::string& /*worker_id*/, const std::vector<ObjectHandle>& /*data_refs*/) {
+    // The stage actor has no cancel method, and work stealing is off by default: nothing is removed.
+    return false;
+}
+
+void RayActorRuntime::cancel_object(const std::vector<ObjectHandle>& /*object_refs*/) {
+    // ray.cancel is not in the Ray C++ API. The pools call this only when work stealing is on, so it is a no-op.
+}
+
+std::vector<ObjectHandle> RayActorRuntime::pending_calls(const std::vector<ObjectHandle>& call_handles) const {
+    std::vector<ObjectHandle> pending;
+    for (ObjectHandle handle : call_handles) {
+        if (!calls_.at(handle).done) {
+            pending.push_back(handle);
+        }
+    }
+    return pending;
+}
+
+void RayActorRuntime::refresh(const std::vector<ObjectHandle>& call_handles) {
+    const std::vector<ObjectHandle> pending = pending_calls(call_handles);
+    if (pending.empty()) {
+        return;
+    }
+    std::vector<ray::ObjectRef<std::string>> refs;
+    refs.reserve(pending.size());
+    for (ObjectHandle handle : pending) {
+        refs.push_back(calls_.at(handle).ref);
+    }
+    const auto waited = ray::Wait(refs, static_cast<int>(refs.size()), 0);
+    std::set<std::string> ready;
+    for (const auto& ref : waited.ready) {
+        ready.insert(ref.ID());
+    }
+    const double current = now();
+    for (ObjectHandle handle : pending) {
+        const Call& call = calls_.at(handle);
+        if (ready.count(call.ref.ID()) != 0) {
+            finish_call(handle);
+        } else if (current - call.submitted_s > stall_timeout_s_) {
+            lose_call(handle, "no result within the stall timeout");
+        }
+    }
+}
+
+void RayActorRuntime::finish_call(ObjectHandle call_handle) {
+    Call& call = calls_.at(call_handle);
+    std::shared_ptr<std::string> value;
+    try {
+        value = call.ref.Get();
+    } catch (const std::exception& error) {
+        lose_call(call_handle, printable(error.what()));
+        return;
+    } catch (...) {
+        lose_call(call_handle, "unknown error");
+        return;
+    }
+    const std::string text = value ? *value : std::string();
+    if (call.is_init) {
+        // Init returns "" on success and the error message otherwise.
+        call.result = text.empty() ? std::string() : "ERR\n" + text;
+    } else {
+        call.result = text;
+    }
+    call.done = true;
+    // The chunk is not needed once its result is in.
+    call.input.clear();
+    call.input.shrink_to_fit();
+}
+
+void RayActorRuntime::lose_call(ObjectHandle call_handle, const std::string& reason) {
+    Call& call = calls_.at(call_handle);
+    counters_[call.stage].lost_calls += 1;
+    if (call.is_init) {
+        call.done = true;
+        call.result = "ERR\nstage setup did not finish (" + reason + ")";
+        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " setup lost its actor (" << reason
+                  << ")\n";
+        return;
+    }
+    if (call.attempts >= kMaxCallRetries) {
+        call.done = true;
+        call.result = "ERR\nbatch lost its actor (" + reason + ") with no retries left";
+        call.input.clear();
+        std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << reason
+                  << ") with no retries left\n";
+        return;
+    }
+    std::cerr << "curator-ray-api: " << stages_[call.stage].pool_name << " batch lost its actor (" << reason
+              << "), resubmitting (attempt " << call.attempts + 2 << ")\n";
+    // Replace the actor unless an earlier loss of this worker already did.
+    if (actors_.count(call.worker_id) == 0) {
+        // The pool deleted the worker: its calls are abandoned, not resubmitted.
+        call.done = true;
+        call.result = "ERR\nthe worker was deleted";
+        call.input.clear();
+        return;
+    }
+    if (actors_.at(call.worker_id).generation == call.generation) {
+        replace_actor(call.worker_id);
+    }
+    Actor& actor = actors_.at(call.worker_id);
+    call.attempts += 1;
+    call.generation = actor.generation;
+    call.submitted_s = now();
+    call.ref = actor.handle.Task(&StageActor::ProcessBatch).Remote(call.input);
+    counters_[call.stage].calls += 1;
+}
+
+bool RayActorRuntime::task_done(const Task& task) const {
+    for (ObjectHandle handle : task.calls) {
+        if (!calls_.at(handle).done) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<ObjectHandle> RayActorRuntime::wait_ready(const std::vector<ObjectHandle>& object_refs) {
+    std::vector<ObjectHandle> calls;
+    for (ObjectHandle handle : object_refs) {
+        const auto task = tasks_.find(handle);
+        if (task != tasks_.end()) {
+            for (ObjectHandle call : task->second.calls) {
+                calls.push_back(call);
+            }
+        } else if (calls_.count(handle) != 0) {
+            calls.push_back(handle);
+        } else {
+            throw std::invalid_argument("wait_ready on an unknown reference");
+        }
+    }
+    refresh(calls);
+    std::vector<ObjectHandle> ready;
+    for (ObjectHandle handle : object_refs) {
+        const auto task = tasks_.find(handle);
+        const bool done = task != tasks_.end() ? task_done(task->second) : calls_.at(handle).done;
+        if (done) {
+            ready.push_back(handle);
+        }
+    }
+    return ready;
+}
+
+TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
+    Task& task = tasks_.at(dynamic_ref);
+    while (!task_done(task)) {
+        refresh(pending_calls(task.calls));
+        if (!task_done(task)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    const RayStageActorSpec& spec = stages_[task.stage];
+    const std::size_t stage = task.stage;
+    const double started_s = task.started_s;
+    TaskResult result;
+    bool restart = false;
+    for (ObjectHandle call_handle : task.calls) {
+        const Call& call = calls_.at(call_handle);
+        if (has_prefix(call.result, "OK\n")) {
+            const std::string text = call.result.substr(3);
+            // An empty output carries no records and no columns, as in the actor-pool path.
+            if (!text.empty()) {
+                result.out_data.push_back(put_sample(call.key, text));
+            }
+            counters_[stage].outputs += 1;
+        } else if (has_prefix(call.result, "ERRRESTART\n") || has_prefix(call.result, "ERR\n")) {
+            const bool is_restart = has_prefix(call.result, "ERRRESTART\n");
+            const std::string message = call.result.substr(is_restart ? 11 : 4);
+            if (!spec.ignore_failures) {
+                throw std::runtime_error(spec.pool_name + ": batch failed: " + message);
+            }
+            counters_[stage].failures += 1;
+            std::cerr << "curator-ray-api: " << spec.pool_name << " batch failed"
+                      << (is_restart ? ", restarting worker" : "") << ": " << message << "\n";
+            if (is_restart) {
+                restart = true;
+                counters_[stage].worker_restarts += 1;
+            }
+        } else {
+            throw std::logic_error(spec.pool_name + ": unexpected call result");
+        }
+    }
+    for (ObjectHandle call_handle : task.calls) {
+        calls_.erase(call_handle);
+    }
+    for (ObjectHandle input : task.inputs) {
+        samples_.erase(input);
+    }
+    tasks_.erase(dynamic_ref);
+
+    TaskResultMetadata metadata;
+    metadata.timing.process_start_time_s = started_s;
+    metadata.timing.process_end_time_s = now();
+    metadata.num_returns = result.out_data.size();
+    metadata.failure_info.should_process_further = !result.out_data.empty();
+    metadata.failure_info.should_restart_worker = restart;
+    result.metadata = metadata;
+    return result;
+}
+
+void RayActorRuntime::kill(const std::string& worker_id) {
+    const auto it = actors_.find(worker_id);
+    if (it != actors_.end()) {
+        it->second.handle.Kill();
+        for (auto handle = actor_workers_.begin(); handle != actor_workers_.end();) {
+            if (handle->second == worker_id) {
+                handle = actor_workers_.erase(handle);
+            } else {
+                ++handle;
+            }
+        }
+        actors_.erase(it);
+    }
+    // The pool re-queues the tasks that were on this worker, so their calls are never read again.
+    for (auto& entry : calls_) {
+        if (!entry.second.done && entry.second.worker_id == worker_id) {
+            entry.second.done = true;
+            entry.second.result = "ERR\nthe worker was deleted";
+            entry.second.input.clear();
+        }
+    }
+}
+
+}  // namespace curator

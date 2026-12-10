@@ -45,7 +45,8 @@ if(TARGET curator)
     # Top-level build: reuse the C++11 library as-is (old ABI matches).
     target_link_libraries(curator-ray-api PRIVATE curator)
     target_link_libraries(curator-ray-worker PRIVATE curator)
-    target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc")
+    target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc")
 else()
     # Standalone: compile the backends sources next to the driver. The Ray worker
     # rebuilds stages by name, so it needs the stage registry and every stage
@@ -91,9 +92,30 @@ else()
         target_include_directories(${target} PRIVATE "${CURATOR_ROOT}/include"
             "${CURATOR_ROOT}/src")
     endforeach()
+    # The streaming loop (--executor loop) and the scheduler it drives: the closure of
+    # pipelines/private/streaming_loop.cc. Only the driver needs it.
+    set(CURATOR_RAY_LOOP_SOURCES
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_loop.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/streaming_autoscaler.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/ray_utils/actor_pool.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/ray_utils/stage_worker.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/allocator.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/data_structures.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/fragmentation_allocation_algorithms.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/naiive_worker_allocation.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/resources.cc")
+    # Same rounding as the library build (the Rust code does not fuse multiply and add).
+    set_source_files_properties(
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/fragmentation_allocation_algorithms.cc"
+        "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc"
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     target_sources(curator-ray-api PRIVATE
         "${CURATOR_ROOT}/src/backends/partition.cc"
-        "${CURATOR_ROOT}/src/backends/ray.cc")
+        "${CURATOR_ROOT}/src/backends/ray.cc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc"
+        ${CURATOR_RAY_LOOP_SOURCES})
 endif()
 
 foreach(target curator-ray-worker curator-ray-api)
