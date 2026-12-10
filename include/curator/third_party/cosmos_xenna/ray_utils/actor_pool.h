@@ -41,8 +41,9 @@
 // Not ported:
 //   * SPMD worker groups: the per-GPU split, the NCCL rendezvous (_find_rendevous_params_for_worker_group,
 //     _get_rendevous_params_for_node) and the cluster port registry. The pool is the non-SPMD path.
-//   * The allocator (add_worker / remove_worker) and resources.WorkerResources.from_internal. The pool does
-//     not own an allocator; the worker group's allocation nodes are the only placement data it reads.
+//   * resources.WorkerResources.from_internal. The allocator calls (add_worker / remove_worker) are not made
+//     here: they are reported to a WorkerGroupObserver (set_worker_group_observer) at the same points. The
+//     worker group's allocation nodes are the only placement data the pool reads.
 //   * stop(), make_stats / calc_median_rate_estimate / to_stats, get_actor_ids, the rate estimator, the
 //     metrics counters and logging. The _task_result_metadatas ring keeps the loopback of
 //     _MAX_QUEUED_TASK_METADATAS (10000).
@@ -298,6 +299,20 @@ private:
 bool is_significant_job_failure(long long total_attempts, long long failed_attempts, double failure_threshold,
                                 double confidence_level = 0.95);
 
+// Observer of the worker groups a pool adds and deletes. Upstream makes WorkerAllocator.add_worker in
+// _add_worker_group (line 787) and WorkerAllocator.remove_worker in _delete_worker_group (line 1108); the port
+// calls these methods at the same points, so the owner of the allocator can make the same calls. The pool does
+// not hold the allocator itself.
+class WorkerGroupObserver {
+public:
+    virtual ~WorkerGroupObserver() = default;
+    // Called before the group's actors are created (upstream: allocator.add_worker(worker)). A throw leaves the
+    // pool unchanged, as upstream's exception does.
+    virtual void on_worker_group_added(const WorkerGroupSpec& spec) = 0;
+    // Called before the group's actors are deleted (upstream: allocator.remove_worker(worker_group_id)).
+    virtual void on_worker_group_removed(const std::string& worker_group_id) = 0;
+};
+
 // The scheduling part of ActorPool. See the header comment for the boundary.
 class ActorPool {
 public:
@@ -334,6 +349,11 @@ public:
     bool pop_completed_task(Task* out);
     // _task_result_metadatas, oldest first.
     const std::deque<TaskResultMetadata>& task_result_metadatas() const { return task_result_metadatas_; }
+    // task_extra_data cleared after it was read (streaming.py line 684 pops every element). Throws nothing.
+    void clear_task_result_metadatas();
+    // Observer for the worker groups the pool adds and deletes; null (the default) reports nothing. The pool does
+    // not own the observer, and it must outlive the pool or be reset to null first.
+    void set_worker_group_observer(WorkerGroupObserver* observer) { worker_group_observer_ = observer; }
 
     // Read-only views of the setup state, in the containers' order (diagnostics and tests).
     // _pending_node_actors: node -> the actor running setup_on_node (insertion order).
@@ -494,6 +514,7 @@ private:
     long long num_actors_failed_to_start_;
     long long created_actor_count_;
     double last_actor_restart_time_;
+    WorkerGroupObserver* worker_group_observer_;
 };
 
 }  // namespace ray_utils

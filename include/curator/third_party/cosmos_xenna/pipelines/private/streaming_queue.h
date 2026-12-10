@@ -125,6 +125,10 @@ public:
     // add_task(task). Records the sample count only when the task has refs.
     void add_task(const Task& task);
 
+    // by_node_id[node_id].extend(refs) (streaming.py line 606, the initial input). Unlike add_task, no sample
+    // count is recorded, and a node entry is created even when refs is empty, as defaultdict does.
+    void extend(const NodeId& node_id, const std::vector<ObjectHandle>& refs);
+
     // maybe_get_batch(stage_batch_size). Returns false for None. Throws std::invalid_argument for a
     // non-positive batch size. The shuffle of active nodes draws from rng.
     bool maybe_get_batch(long long stage_batch_size, PyRandom& rng, Task& out);

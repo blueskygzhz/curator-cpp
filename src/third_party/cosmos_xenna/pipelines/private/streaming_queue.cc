@@ -263,6 +263,12 @@ void Queue::record_samples(long long count) {
     }
 }
 
+void Queue::extend(const NodeId& node_id, const std::vector<ObjectHandle>& refs) {
+    // self.by_node_id[node_id].extend(refs) (streaming.py line 606). No sample count is recorded.
+    const std::size_t index = find_or_add_node(node_id);
+    by_node_[index].refs.insert(by_node_[index].refs.end(), refs.begin(), refs.end());
+}
+
 void Queue::add_task(const Task& task) {
     const std::size_t index = find_or_add_node(task.origin_node_id);
     long long count = 0;

@@ -296,7 +296,8 @@ ActorPool::ActorPool(std::string pool_name, std::size_t slot_count, std::size_t 
       num_actors_tried_to_start_(0),
       num_actors_failed_to_start_(0),
       created_actor_count_(0),
-      last_actor_restart_time_(0.0) {
+      last_actor_restart_time_(0.0),
+      worker_group_observer_(nullptr) {
     // self._last_actor_restart_time = time.time() (line 497)
     last_actor_restart_time_ = now();
 }
@@ -396,6 +397,11 @@ void ActorPool::add_actor_to_delete(const std::string& worker_group_id) {
     worker_groups_to_delete_.push_back(worker_group_id);
 }
 
+void ActorPool::clear_task_result_metadatas() {
+    // self._task_result_metadatas after pop_all_deque_elements (streaming.py line 684)
+    task_result_metadatas_.clear();
+}
+
 void ActorPool::add_actor_to_create(const WorkerGroupSpec& spec) {
     // self._worker_groups_to_create.append(worker) (lines 630-631)
     worker_groups_to_create_.push_back(spec);
@@ -408,6 +414,10 @@ void ActorPool::add_worker_group(const WorkerGroupSpec& spec) {
     }
     if (find_worker_group(spec.id) != nullptr) {
         throw std::invalid_argument("worker group already exists: " + spec.id);
+    }
+    // self._allocator.add_worker(worker) (line 787), before the actors are created
+    if (worker_group_observer_ != nullptr) {
+        worker_group_observer_->on_worker_group_added(spec);
     }
     // assert len(worker.allocations) == 1 (line 803)
     if (spec.allocation_nodes.size() != 1) {
@@ -824,7 +834,8 @@ void ActorPool::maybe_resize_num_slots_per_actor() {
 }
 
 WorkerGroupSpec ActorPool::delete_worker_group(const std::string& worker_group_id) {
-    // _delete_worker_group (lines 1102-1114). The allocator and the port registry calls are not ported.
+    // _delete_worker_group (lines 1102-1114). The port registry is not ported; the allocator call is reported to the
+    // observer (line 1108).
     WorkerGroup* group = find_worker_group(worker_group_id);
     if (group == nullptr) {
         throw std::invalid_argument("unknown worker group: " + worker_group_id);
@@ -836,6 +847,10 @@ WorkerGroupSpec ActorPool::delete_worker_group(const std::string& worker_group_i
             worker_groups_.erase(worker_groups_.begin() + static_cast<std::ptrdiff_t>(i));
             break;
         }
+    }
+    // self._allocator.remove_worker(worker_group.worker_group.id) (line 1108)
+    if (worker_group_observer_ != nullptr) {
+        worker_group_observer_->on_worker_group_removed(worker_group_id);
     }
     // for actor_id in worker_group.actors: self._delete_actor(actor_id) (lines 1112-1113)
     for (const ActorSpec& actor : spec.actors) {
