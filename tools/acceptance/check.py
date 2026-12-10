@@ -121,6 +121,11 @@ GATES.append({"name": "fixture.pipeline_loop", "description": "streaming run_pip
                                  "tests/fixtures/cosmos_pipeline_loop_fixture.txt", to_stdout=True), "optional": None})
 
 
+GATES.append({"name": "fixture.batch", "description": "batch run_pipeline fixture reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.batch", "tools/fixtures/cosmos_batch/gen_fixture.py",
+                                 "tests/fixtures/cosmos_batch_fixture.txt", to_stdout=True), "optional": None})
+
+
 @gate("actor_pool.pending", "5.3c: pending/node-setup state machine is ported (num_actors, add_actor_to_create)")
 def actor_pool_pending():
     text = (ROOT / "include/curator/third_party/cosmos_xenna/ray_utils/actor_pool.h").read_text(encoding="utf-8")
@@ -240,8 +245,10 @@ def cluster_compare(kind):
     work = pathlib.Path(tempfile.mkdtemp())
     inp = work / "in"
     inp.mkdir()
-    rows = [{"id": i, "text": f"see https://example.com/p{i} for item {i}, it's fine\nnext line {i}"}
-            for i in range(120)]
+    # Every third row is short (8 chars, 3 words): it passes word-count and is dropped by min_length 15,
+    # so the two-stage chain really drops records and a wrong chain cannot match the reference.
+    rows = [{"id": i, "text": "ab cd ef" if (kind == "wide" and i % 3 == 0)
+             else f"see https://example.com/p{i} for item {i}, it's fine\nnext line {i}"} for i in range(120)]
     (inp / "part-0.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     if kind == "modify":
         pipeline = {"stages": [{"name": "urls", "class": "Modify", "config": {"modifiers": [
@@ -257,9 +264,7 @@ def cluster_compare(kind):
                 {"filter": "word-count", "min": 2, "score_field": "wc"}], "num_workers": 15}},
             {"name": "len", "class": "TextLengthFilter", "config": {"min_length": 15, "num_workers": 15}}],
             "output": {"fields": ["id", "text", "wc"]}}
-        cli_cmd = [str(BUILD / "curator-cpp"), "score-filter", "--filter", "word-count", "--min", "2",
-                   "--score-field", "wc", "--input", str(inp / "part-0.jsonl"),
-                   "--output-field", "id", "--output-field", "text", "--output-field", "wc"]
+        cli_cmd = "two-step"  # score-filter, then the length filter on its output (see below)
     pfile = work / "pipe.json"
     pfile.write_text(json.dumps(pipeline))
     out_dir = work / "ray"
@@ -269,10 +274,21 @@ def cluster_compare(kind):
     if code:
         return "FAIL", "ray exit %d: %s" % (code, out[-200:])
     ray_rows = [json.loads(l) for l in (out_dir / "part-00000.jsonl").read_text().splitlines() if l.strip()]
-    if cli_cmd:
-        _, cli_out = run(cli_cmd)
-        cli_rows = [json.loads(l) for l in cli_out.splitlines() if l.strip()]
-        return ("PASS", f"{len(ray_rows)} records") if cli_rows == ray_rows else ("FAIL", "content differs")
+    if cli_cmd == "two-step":
+        step1 = subprocess.run([str(BUILD / "curator-cpp"), "score-filter", "--filter", "word-count", "--min", "2",
+                                "--score-field", "wc", "--input", str(inp / "part-0.jsonl"),
+                                "--output-field", "id", "--output-field", "text", "--output-field", "wc"],
+                               capture_output=True, text=True)
+        step2 = subprocess.run([str(BUILD / "curator-cpp"), "--min-length", "15"], input=step1.stdout,
+                               capture_output=True, text=True)
+        if step1.returncode or step2.returncode:
+            return "FAIL", "CLI reference failed"
+        cli_rows = [json.loads(l) for l in step2.stdout.splitlines() if l.strip()]
+        dropped = len(rows) - len(cli_rows)
+        if dropped <= 0:
+            return "FAIL", "reference dropped nothing; the gate would not test the chain"
+        return ("PASS", f"{len(ray_rows)} records, {dropped} dropped by the chain") \
+            if cli_rows == ray_rows else ("FAIL", "content differs")
     return ("PASS", f"{len(ray_rows)} records ran") if ray_rows else ("FAIL", "no records")
 
 
