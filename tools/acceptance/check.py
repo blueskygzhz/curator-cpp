@@ -30,6 +30,7 @@ BUILD = ROOT / "build2"
 RAYAPI = ROOT / "build-rayapi"
 UPSTREAM = pathlib.Path("/data/workspace/QQMail/Curator")
 PY = sys.executable
+DASHBOARD = os.environ.get("CURATOR_DASHBOARD", "http://127.0.0.1:8265")
 
 
 def run(cmd, cwd=ROOT, env=None, timeout=1800):
@@ -268,12 +269,20 @@ def cluster_compare(kind):
     pfile = work / "pipe.json"
     pfile.write_text(json.dumps(pipeline))
     out_dir = work / "ray"
-    code, out = run([str(RAYAPI / "curator-ray-api"), "--ray-address", host, "--input-dir", str(inp),
-                     "--output-dir", str(out_dir), "--pipeline", str(pfile), "--files-per-partition", "1"],
+    # No --executor flag: these gates test the default executor (loop). The dashboard is passed explicitly
+    # because the single-node head binds it to 127.0.0.1 only.
+    code, out = run([str(RAYAPI / "curator-ray-api"), "--ray-address", host, "--dashboard", DASHBOARD,
+                     "--input-dir", str(inp), "--output-dir", str(out_dir), "--pipeline", str(pfile),
+                     "--files-per-partition", "1"],
                     env=env, timeout=1200)
     if code:
         return "FAIL", "ray exit %d: %s" % (code, out[-200:])
     ray_rows = [json.loads(l) for l in (out_dir / "part-00000.jsonl").read_text().splitlines() if l.strip()]
+    if isinstance(cli_cmd, list):  # modify: one CLI command is the whole reference
+        _, cli_out = run(cli_cmd)
+        cli_rows = [json.loads(l) for l in cli_out.splitlines() if l.strip()]
+        return ("PASS", f"{len(ray_rows)} records identical to CLI") if cli_rows == ray_rows \
+            else ("FAIL", "content differs from CLI")
     if cli_cmd == "two-step":
         step1 = subprocess.run([str(BUILD / "curator-cpp"), "score-filter", "--filter", "word-count", "--min", "2",
                                 "--score-field", "wc", "--input", str(inp / "part-0.jsonl"),
