@@ -263,8 +263,9 @@ def gpu_loop():
     present = subprocess.run(["sh", "-c", "command -v nvidia-smi >/dev/null && nvidia-smi -L"],
                              capture_output=True, text=True)
     if not present.stdout.strip():
-        return "OPEN", "no GPU on this host (nvidia-smi absent); loop rejects GPU stages explicitly (exit 2)"
-    return "OPEN", "GPU present but the loop GPU placement test is not written yet"
+        return "OPEN", ("no GPU on this host (nvidia-smi absent); GPU stages run only on real Ray nodes "
+                         "(a virtual topology is refused, exit 2), and no GPU run has been verified")
+    return "OPEN", "GPU present; the loop GPU run on real nodes is not yet verified"
 
 
 @gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
