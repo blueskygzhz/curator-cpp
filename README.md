@@ -130,16 +130,33 @@ ray start --head --port 6379
 | 不给（默认）/ `--executor loop` | 默认执行器。C++ 移植的 cosmos-xenna 调度（`run_pipeline` 的 loop，`src/backends/ray.cc` 的 `run_pipeline_loop`）：调度器按集群 CPU 数决定各阶段的 actor 数并自动扩缩，STREAMING 与 BATCH 两种 `execution_mode` 都走这条路径。`loop` 是默认值的显式写法，保留为兼容别名。 |
 | `--executor pools` | 旧路径（`kStageActorPools`）：每个阶段一个固定大小的 actor pool，由 driver 按 STREAMING/BATCH 顺序投喂数据。只在显式指定时使用，代码未改动，可用于对照与回归。 |
 
-**`--cluster-cpus` 自动检测（loop）**：loop 需要集群 CPU 总数来决定 pool 大小。C++ Ray API 没有资源查询接口，因此未给 `--cluster-cpus` 时，驱动读取 dashboard 的 `GET /nodes?view=summary`，把所有 `raylet.state` 为 `ALIVE` 的节点的 `raylet.resourcesTotal.CPU` 相加。
+**集群节点（loop：真实节点，默认）**：loop 的调度节点就是集群的真实 Ray 节点。C++ Ray API 没有资源查询接口，因此驱动读取 dashboard 的 `GET /nodes?view=summary`，对每个 `raylet.state` 为 `ALIVE` 的节点取：
 
-- dashboard 地址默认为 `http://<--ray-address 的 host>:8265`；未给 `--ray-address` 时取环境变量 `RAY_ADDRESS`。两者都没有时（进程内 local mode 无集群地址）无法推导，须给 `--dashboard` 或 `--cluster-cpus`。`--dashboard URL` 可覆盖（仅用于这次检测，只接受 `http://`）。
+- 节点名：`raylet.nodeId`。分配器的节点 id 即 Ray 节点 id，actor 据此钉住（见下）。
+- IP：`raylet.nodeManagerAddress`，缺省时取顶层 `ip`；两者都没有则报错（钉住需要 IP）。
+- CPU / GPU：`raylet.resourcesTotal.CPU` / `GPU`（缺省 0）。节点的 CPU 数按 `cpu_allocation_percentage` 截为整数（与上游 `make_cluster_resources_for_ray_cluster` 相同）。
+- GPU 索引：顶层 `gpus` 列表的 `index`，排序后取前 `GPU` 个（与上游 `_get_gpus` 按 Ray 的 GPU 数截取一致）。没有 `gpus` 列表时按 `0..n-1` 假定（未读取）。列表少于 GPU 数则报错。
+- `node_count` 取存活节点数，`num_workers_per_node` 按它展开，因此多节点集群上 pool 会比旧版（固定为 1 节点）大，与上游一致。
+- 启动时在 stderr 输出 `curator-ray-api: scheduling on N live node(s): X CPUs, Y GPUs`；`--verbose` 逐节点输出。
+
+- dashboard 地址默认为 `http://<--ray-address 的 host>:8265`；未给 `--ray-address` 时取环境变量 `RAY_ADDRESS`。两者都没有时（进程内 local mode 无集群地址）无法推导，须给 `--dashboard`，或改用虚拟节点（`--cluster-cpus`，见下）。`--dashboard URL` 可覆盖（仅用于这次读取，只接受 `http://`）。
 - 注意：dashboard 默认只监听 `--webui` 所指地址（`ray start --head` 默认为 `127.0.0.1`），此时需用 `--dashboard http://127.0.0.1:8265`，或让 dashboard 监听可达的地址。
 - 鉴权：依次取 `RAY_AUTH_TOKEN`、`RAY_AUTH_TOKEN_PATH` 指向的文件、`~/.ray/auth_token`，以 `x-ray-authorization: Bearer <token>` 发送。
-- 检测到的值输出到 stderr，例如 `curator-ray-api: detected 32 CPUs on 1 live node(s) from http://<head>:8265 (--cluster-cpus not given)`。
-- 读取失败（连接不上、鉴权被拒、非 200、无存活节点、响应无法解析）一律报错并以退出码 2 结束，不会静默退回其他值。显式 `--cluster-cpus N` 优先，此时不访问 dashboard。
-- 检测不改变 `--num-nodes`（默认 1）。该值既用于 `num_workers_per_node` 的展开，也用于调度器的节点切分（CPU 总数除以节点数），多节点集群应按实际节点数显式给出。
+- 读取失败（连接不上、鉴权被拒、非 200、无存活节点、响应无法解析、节点缺 IP）一律报错并以退出码 2 结束，不会静默退回其他值。
 
-**GPU 限制**：loop 为 GPU 阶段分配 GPU（与上游一致：每个 actor 的 `CUDA_VISIBLE_DEVICES` 取自其分配的 GPU 索引），`--cluster-gpus` 未给出时从 dashboard 读取 GPU 总数（仅当某阶段需要 GPU）。但 C++ Ray API 没有节点亲和性（上游 `NodeAffinitySchedulingStrategy(soft=False)`），GPU actor 无法钉在其分配节点上，因此 loop 在启动该 actor 时以非零退出码报错，并写明原因；不会静默在别的节点上启动。需要 GPU 阶段时使用 `--executor pools`（并给出 `--cluster-gpus`）。CPU actor 的节点同样不被强制（调度器的节点名不是 Ray 节点），首次创建时在 stderr 打印一行说明。
+**虚拟节点（显式给出时）**：`--num-nodes N`、`--cluster-cpus X` 或 `--cluster-gpus Y` 任一给出，即选择虚拟切分（与旧版语义相同）：N 个虚拟节点 `node-0..n-1`（默认 1）平分 X（未给则由 dashboard 读取总数）和 Y，不钉 actor，Ray 自行放置。`--num-nodes` 不与真实节点数比对。`--cluster-cpus` 作为总量覆盖仍可用于 CPU 阶段。含 GPU 阶段时虚拟节点在启动前报错（退出码 2），因为其 GPU 索引无法对应到 Ray 放置的节点：请去掉这些选项以读取真实节点，或使用 `--executor pools`。`--cluster-cpus N` 且不给 `--ray-address` 的 local mode 只能走这条路径。
+
+**节点钉住（`node:<ip>` 资源）**：C++ Ray API 没有节点亲和性接口（`ray::ActorCreator` 只有 `SetResource`、`SetPlacementGroup`、`SetRuntimeEnv`），但 Ray 为每个节点提供资源 `node:<ip>`（值 1.0，`ray/_private/resource_and_label_spec.py` 249 行）。loop 的每个 actor 以 `SetResource("node:<ip>", 0.001)` 创建，只能调度到其分配节点（实现：`src/ray_api/ray_actor_runtime.cc` 的 `spawn`，pin 的查找：`src/ray_api/cluster_cpus.cc` 的 `node_pin_for`）。替换死亡的 actor 时同样钉在原节点。分配的节点不是 Ray 节点时报错，不静默放置。
+
+- 与上游等价：硬性钉住，对应上游 `NodeAffinitySchedulingStrategy(node_id=allocation.node, soft=False)`（`actor_pool.py` 716-727 行）；actor 不会迁到其他节点。
+- 与上游不等价：（1）上游以 GCS 节点亲和调度，这里借助节点资源实现，依赖 `node:<ip>` 与 raylet 地址一致（取自 `nodeManagerAddress`）；（2）节点不可用时的行为未在集群上验证（上游 soft=False 的失败方式这里未复现）；（3）`num_cpus` 仍按 CPU 资源计（见 `ray_actor_runtime.h`）；（4）只有 loop 路径钉住，`--executor pools` 没有改动；（5）虚拟节点不钉（见上）。
+
+**GPU 对齐**：loop 为 GPU 阶段分配 GPU（与上游一致），每个 actor 的 `CUDA_VISIBLE_DEVICES` 取自其分配的 GPU 索引（`loop_pool.cc` 的 `get_gpu_index`），这些索引是该 actor 所钉节点的 GPU 索引（dashboard 的 GPU 列表）。GPU 阶段的 actor 与 CPU actor 一样钉在其分配节点上，不再有临时拒绝。仍未对齐的点：
+
+- GPU 索引来自 dashboard 顶层 `gpus` 列表（reporter 报告的物理 GPU），不是上游的 pynvml 结果（上游按节点的 `CUDA_VISIBLE_DEVICES` 过滤、并使用 GPU UUID）。若节点的 `CUDA_VISIBLE_DEVICES` 选择了部分 GPU，索引与 Ray 的 GPU 资源可能不对应（未验证）。没有 `gpus` 列表时假定 `0..n-1`（未读取）。
+- GPU 型号与 UUID 不读取：节点的 GPU 以随机 UUID 建模（`scheduling::Uuid::new_v4()`），dashboard 的 GPU 名称与 UUID 未用于调度。
+- SPMD 阶段未移植：`actor_pool.cc` 只实现非 SPMD 的 actor 创建（上游 `_create_actor_for_worker_group` 的 `is_spmd` 分支、rendezvous 环境变量与每 actor 一块 GPU 的约束都不在 C++ 中）。
+- 尚无在 GPU 集群上的运行验证：`tools/acceptance/check.py` 的 `gpu.loop` 仍为 OPEN。
 
 **actor 死亡（`--actor-death`，默认 `fail`，与上游一致）**：loop 中某个阶段的 actor 在调用中途死亡（被 kill、OOM 等）时：
 
@@ -149,11 +166,11 @@ ray start --head --port 6379
 实现位置：`src/ray_api/ray_actor_runtime.cc` 的 `lose_call`（fail 在此抛出，retry 在此重投递，`kMaxCallRetries` 为重试上限），策略枚举 `ActorDeathPolicy`（`include/curator/backends/ray.h`）。
 
 ```sh
-# 默认 loop，CPU 数从 dashboard 读取
+# 默认 loop：真实节点从 dashboard 读取，每个 actor 钉在其分配节点上
 ./build-rayapi/curator-ray-api --ray-address <head>:6379 \
     --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
 
-# 显式 CPU 数（不访问 dashboard）
+# 虚拟节点：32 CPU 平分到 1 个虚拟节点，不钉 actor（不访问节点列表，CPU 总数显式给出）
 ./build-rayapi/curator-ray-api --ray-address <head>:6379 --cluster-cpus 32 \
     --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
 

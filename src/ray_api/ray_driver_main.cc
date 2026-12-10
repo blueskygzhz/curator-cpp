@@ -24,11 +24,17 @@
 //
 // Executors (--executor): the default is "loop", the C++ port of cosmos-xenna's scheduler (the same
 // code path as --executor loop). "pools" selects the older one-actor-pool-per-stage path, and is only used
-// when asked for explicitly. The loop sizes its pools from the cluster's CPUs: when --cluster-cpus is not
-// given they are read from the dashboard (--dashboard URL, default http://<host of --ray-address>:8265).
-// The GPUs are read the same way when a stage needs GPUs and --cluster-gpus is not given. The loop allocates GPUs
-// to stages, but a GPU actor cannot be placed on its allocation node through the Ray C++ API, so the run fails
-// when it starts that actor (see ray_actor_runtime.h); --executor pools runs GPU stages.
+// when asked for explicitly.
+//
+// Nodes (loop): by default the loop reads the cluster's live nodes from the dashboard (--dashboard URL, default
+// http://<host of --ray-address>:8265; RAY_ADDRESS when --ray-address is not given). Each node is a scheduler node named by
+// its Ray node id, its CPUs and GPUs are the node's own (raylet.resourcesTotal), its GPU indices are the dashboard's GPU
+// list, and each actor is pinned to its allocation node with the node's "node:<ip>" resource (ray_actor_runtime.h).
+// --num-nodes, --cluster-cpus or --cluster-gpus declares a virtual topology instead: node_count virtual nodes (node-0..n-1,
+// default 1) split the declared --cluster-cpus and --cluster-gpus (the values read from the dashboard when not given), and no
+// actor is pinned. A virtual topology cannot run GPU stages (the run is refused before it starts); --executor pools runs
+// them. The loop sizes its pools from the CPUs of the nodes, and allocates GPUs to stages (CUDA_VISIBLE_DEVICES is the
+// allocation's GPU indices).
 //
 // Actor death (--actor-death, loop only): by default a stage actor that dies in the middle of a call fails the run
 // (exit 2, the message names the stage and the actor), as upstream cosmos-xenna does. --actor-death retry is a
@@ -245,28 +251,57 @@ int main(int argc, char** argv) {
         }
         const curator::PipelineDescription description =
             curator::read_pipeline_description(pipeline_path);
-        const std::vector<curator::StagePlan> plans =
-            curator::plan_stages(description.stages, options.node_count);
+        std::vector<curator::StagePlan> plans = curator::plan_stages(description.stages, options.node_count);
 
+        // The loop schedules on the cluster's real nodes, read from the dashboard, unless a virtual topology is declared
+        // with --num-nodes, --cluster-cpus or --cluster-gpus (then the nodes are virtual, see ray.h). With real nodes each
+        // actor is pinned to its node and node_count is the number of live nodes.
+        const bool virtual_nodes = !node_count.empty() || !cluster_cpus.empty() || !cluster_gpus.empty();
         const bool loop = options.execution_path == curator::RayExecutionPath::kStreamingLoop;
         if (loop) {
             bool needs_gpus = false;
             for (const curator::StagePlan& plan : plans) {
                 needs_gpus = needs_gpus || plan.resources.gpus > 0;
             }
-            // The loop sizes its pools from the cluster's CPUs and, when a stage needs GPUs, from its GPUs; the C++
-            // Ray API cannot query them, so the dashboard of the cluster is asked instead. A failure here stops the
+            // The C++ Ray API cannot query the cluster, so the dashboard of the cluster is asked. A failure here stops the
             // run (exit 2).
-            if (cluster_cpus.empty() || (needs_gpus && cluster_gpus.empty())) {
+            const auto dashboard_for_cluster = [&]() {
                 std::string address = options.address;
                 if (address.empty()) {
                     if (const char* env_address = std::getenv("RAY_ADDRESS")) {
                         address = env_address;
                     }
                 }
-                const std::string dashboard_url =
-                    dashboard.empty() ? curator::dashboard_url_for_address(address) : dashboard;
-                const curator::ClusterCpus detected = curator::query_cluster_cpus(dashboard_url);
+                return dashboard.empty() ? curator::dashboard_url_for_address(address) : dashboard;
+            };
+            if (!virtual_nodes) {
+                const std::vector<curator::ClusterNode> nodes = curator::query_cluster_nodes(dashboard_for_cluster());
+                double total_cpus = 0.0;
+                double total_gpus = 0.0;
+                for (const curator::ClusterNode& node : nodes) {
+                    total_cpus += node.cpus;
+                    total_gpus += node.gpus;
+                }
+                if (total_cpus <= 0.0) {
+                    throw std::runtime_error("the live nodes report no CPU resource; pass --cluster-cpus N");
+                }
+                options.cluster_nodes = nodes;
+                options.node_count = static_cast<long long>(nodes.size());
+                options.cluster_cpus = total_cpus;
+                options.cluster_gpus = total_gpus;
+                // The pool count per node (num_workers_per_node) and the per-node split follow the real node count.
+                plans = curator::plan_stages(description.stages, options.node_count);
+                std::cerr << "curator-ray-api: scheduling on " << nodes.size() << " live node(s): " << total_cpus
+                          << " CPUs, " << total_gpus << " GPUs (read from the dashboard; each actor is pinned to its node)\n";
+                if (options.verbose) {
+                    for (const curator::ClusterNode& node : nodes) {
+                        std::cerr << "curator-ray-api: node " << node.node_id << " ip " << node.ip << " " << node.cpus
+                                  << " CPUs " << node.gpus << " GPUs\n";
+                    }
+                }
+            } else if (cluster_cpus.empty() || (needs_gpus && cluster_gpus.empty())) {
+                // Virtual nodes: the totals the loop splits over them are read when they are not given.
+                const curator::ClusterCpus detected = curator::query_cluster_cpus(dashboard_for_cluster());
                 if (cluster_cpus.empty()) {
                     options.cluster_cpus = detected.cpus;
                     std::cerr << "curator-ray-api: detected " << detected.cpus << " CPUs on " << detected.live_nodes

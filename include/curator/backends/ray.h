@@ -31,8 +31,9 @@ namespace curator {
 //   kStreamingLoop (default, --executor loop): the ported cosmos-xenna run_pipeline schedules the pools, and its
 //     autoscaler sizes them. execution_mode selects the loop: STREAMING runs the streaming loop (streaming_loop.h, with
 //     the autoscaler), BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus (and
-//     cluster_gpus when a stage needs GPUs). GPU stages are allocated GPUs, but their actors cannot be placed on the
-//     allocation node with the Ray C++ API, so the loop fails when it starts one (ray_actor_runtime.h).
+//     cluster_gpus when a stage needs GPUs). With cluster_nodes (the cluster's real nodes) the scheduler's nodes are
+//     those Ray nodes, and each actor is pinned to its allocation node (ray_actor_runtime.h). Without them the nodes are
+//     virtual, actors are not pinned, and a GPU stage is refused before the run.
 //   kStageActorPools (--executor pools): the older path, one actor pool per stage, fed by the driver in STREAMING or
 //     BATCH order. It is used only when selected explicitly.
 enum class RayExecutionPath { kStreamingLoop, kStageActorPools };
@@ -66,6 +67,19 @@ public:
     virtual void put_result(std::size_t index, const std::string& text) = 0;
 };
 
+// One live node of the Ray cluster, as the dashboard reports it (src/ray_api/cluster_cpus.h).
+struct ClusterNode {
+    // The Ray node id: the scheduler's name of the node, and the node an allocation refers to.
+    std::string node_id;
+    // The node's IP address. Ray gives every node the resource "node:<ip>", which pins an actor to it.
+    std::string ip;
+    // The node's CPUs (raylet.resourcesTotal.CPU) and GPUs (raylet.resourcesTotal.GPU).
+    double cpus = 0.0;
+    double gpus = 0.0;
+    // The hardware index of each GPU, as CUDA_VISIBLE_DEVICES names it (one entry per GPU).
+    std::vector<int> gpu_indices;
+};
+
 struct RayExecutorOptions {
     // Scheduler of run_pipeline (see RayExecutionPath).
     RayExecutionPath execution_path = RayExecutionPath::kStreamingLoop;
@@ -83,13 +97,18 @@ struct RayExecutorOptions {
     std::string existing_executor_config;
     // JSON object of extra env vars, merged last (wins over config env_vars).
     std::string env_vars;
-    // Cluster size used to expand num_workers_per_node into a pool size. The C++ Ray API exposes
-    // no node list, so it is a driver option (default 1 = one node's worth of workers).
+    // Cluster size used to expand num_workers_per_node into a pool size. With cluster_nodes it is their count (the
+    // driver sets it); otherwise it is the virtual node count (--num-nodes, default 1 = one node's worth of workers).
     long long node_count = 1;
+    // The cluster's real nodes (the driver reads them from the dashboard when --num-nodes, --cluster-cpus and
+    // --cluster-gpus are not given). When non-empty the loop schedules on these nodes, named by their Ray node ids, and
+    // pins each actor to its allocation node. When empty the nodes are virtual: node_count nodes split from cluster_cpus
+    // and cluster_gpus, and no actor is pinned. Ignored by the pools path.
+    std::vector<ClusterNode> cluster_nodes;
     // Total CPUs the cluster offers, declared by the operator (--cluster-cpus). libray_api exposes no
     // resource query, so when this is set the driver rejects, before starting anything, a stage whose
     // num_workers x cpus cannot fit. 0 disables the check. The loop needs it: when --cluster-cpus is not
-    // given, curator-ray-api fills it from the dashboard before the run.
+    // given, curator-ray-api fills it from the dashboard before the run (the sum over cluster_nodes, when given).
     double cluster_cpus = 0.0;
     // Longest the driver waits with work in flight and no batch finishing. A batch whose actor died
     // never resolves, so without this the run would wait forever (--stall-timeout-s). On the loop path a
@@ -97,8 +116,8 @@ struct RayExecutorOptions {
     double stall_timeout_s = 600.0;
     // What happens when a stage actor dies mid-call on the loop path (see ActorDeathPolicy). Default fail, as upstream.
     ActorDeathPolicy actor_death = ActorDeathPolicy::kFail;
-    // GPUs the cluster offers, declared by the operator (--cluster-gpus), checked like cluster_cpus.
-    // 0 disables the check.
+    // GPUs the cluster offers, declared by the operator (--cluster-gpus), checked like cluster_cpus (the sum over
+    // cluster_nodes, when given). 0 disables the check.
     double cluster_gpus = 0.0;
     // Batches each actor may have in flight. The pool stays saturated without buffering the whole
     // input, like the bounded queues of the upstream streaming pipeline.

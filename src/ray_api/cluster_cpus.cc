@@ -7,8 +7,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -258,9 +260,64 @@ HttpReply http_get(const DashboardUrl& url, const std::string& path, const std::
     return reply;
 }
 
-// Sums raylet.resourcesTotal.<resource> over the ALIVE nodes of a /nodes?view=summary reply. Uses the project's JSON
-// decoder: each level is a raw-fragment map, so the nested values are decoded one object at a time.
-double alive_resource_in_summary(const std::string& body, const char* resource, std::size_t* live_nodes) {
+// The raw JSON fragment of `key` in a decoded object, or nullptr when the key is absent.
+const std::string* fragment_of(const DocumentBatch::Record& object, const char* key) {
+    const auto found = object.find(key);
+    return found == object.end() ? nullptr : &found->second;
+}
+
+// The value of a JSON string fragment. Throws when the fragment is not a string.
+std::string string_of(const std::string& fragment, const std::string& what) {
+    if (fragment.empty() || fragment[0] != '"') {
+        throw std::runtime_error(what + " is not a string");
+    }
+    return decode_json_string(fragment);
+}
+
+// The value of a JSON number fragment. Throws when the fragment is not a number.
+double number_of(const std::string& fragment, const std::string& what) {
+    if (fragment.empty() || (fragment[0] != '-' && (fragment[0] < '0' || fragment[0] > '9'))) {
+        throw std::runtime_error(what + " is not a number: " + fragment);
+    }
+    return std::strtod(fragment.c_str(), nullptr);
+}
+
+// The fields of a JSON object fragment. Throws when the fragment is not an object.
+DocumentBatch::Record object_of(const std::string& fragment, const std::string& what) {
+    if (fragment.empty() || fragment[0] != '{') {
+        throw std::runtime_error(what + " is not an object");
+    }
+    return decode_json_object(fragment);
+}
+
+// A numeric field of an object: `fallback` when the key is absent or null.
+double number_field(const DocumentBatch::Record& object, const char* key, double fallback, const std::string& what) {
+    const std::string* fragment = fragment_of(object, key);
+    if (fragment == nullptr || *fragment == "null") {
+        return fallback;
+    }
+    return number_of(*fragment, what);
+}
+
+// One GET of the node summary. Throws with the reason when the dashboard rejects the token or answers with an error.
+HttpReply fetch_node_summary(const DashboardUrl& url) {
+    const HttpReply reply = http_get(url, "/nodes?view=summary", read_auth_token());
+    if (reply.status == 401 || reply.status == 403) {
+        throw std::runtime_error("Ray dashboard at " + url.base + " rejected the request (HTTP " +
+                                 std::to_string(reply.status) +
+                                 "): set RAY_AUTH_TOKEN, RAY_AUTH_TOKEN_PATH or ~/.ray/auth_token to the cluster "
+                                 "token, or pass --cluster-cpus N");
+    }
+    if (reply.status != 200) {
+        throw std::runtime_error("Ray dashboard at " + url.base + " answered HTTP " +
+                                 std::to_string(reply.status) + " to /nodes?view=summary");
+    }
+    return reply;
+}
+
+// The node objects (raw JSON) of a /nodes?view=summary reply, in order. Throws when the dashboard reported a failure
+// or the reply has no data.summary. Uses the project's JSON decoder: each level is a raw-fragment map.
+std::vector<std::string> summary_nodes(const std::string& body) {
     const DocumentBatch::Record top = decode_json_object(body);
     const auto result = top.find("result");
     if (result != top.end() && result->second == "false") {
@@ -277,9 +334,14 @@ double alive_resource_in_summary(const std::string& body, const char* resource, 
     if (summary == data_object.end()) {
         throw std::runtime_error("reply has no data.summary field");
     }
+    return decode_json_array(summary->second);
+}
+
+// Sums raylet.resourcesTotal.<resource> over the ALIVE nodes of a /nodes?view=summary reply.
+double alive_resource_in_summary(const std::string& body, const char* resource, std::size_t* live_nodes) {
     double total = 0.0;
     std::size_t live = 0;
-    for (const std::string& node_json : decode_json_array(summary->second)) {
+    for (const std::string& node_json : summary_nodes(body)) {
         const DocumentBatch::Record node = decode_json_object(node_json);
         const auto raylet_fragment = node.find("raylet");
         if (raylet_fragment == node.end() || raylet_fragment->second.empty() || raylet_fragment->second[0] != '{') {
@@ -322,6 +384,41 @@ double alive_gpus_in_summary(const std::string& body) {
     return alive_resource_in_summary(body, "GPU", &live_nodes);
 }
 
+// The GPU indices of a node: the "index" of each entry of its top-level "gpus" list, sorted, the first `count` of them
+// (the list is capped to Ray's GPU count, as upstream _get_gpus does). A node without a list has 0..count-1.
+std::vector<int> gpu_indices_of(const DocumentBatch::Record& node, const std::string& node_id, std::size_t count) {
+    std::vector<int> indices;
+    const std::string* list = fragment_of(node, "gpus");
+    if (list != nullptr && !list->empty() && (*list)[0] == '[') {
+        for (const std::string& gpu_json : decode_json_array(*list)) {
+            const DocumentBatch::Record gpu = object_of(gpu_json, "node " + node_id + " gpus entry");
+            const std::string* index = fragment_of(gpu, "index");
+            if (index == nullptr) {
+                throw std::runtime_error("node " + node_id + " has a GPU entry with no index");
+            }
+            const double value = number_of(*index, "node " + node_id + " GPU index");
+            if (value < 0.0 || value > 255.0 || value != std::floor(value)) {
+                throw std::runtime_error("node " + node_id + " has GPU index " + *index + ", not an integer in 0..255");
+            }
+            indices.push_back(static_cast<int>(value));
+        }
+    }
+    if (indices.empty()) {
+        for (std::size_t i = 0; i < count; ++i) {
+            indices.push_back(static_cast<int>(i));
+        }
+        return indices;
+    }
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    if (indices.size() < count) {
+        throw std::runtime_error("node " + node_id + " has " + std::to_string(count) + " GPUs but its GPU list names " +
+                                 std::to_string(indices.size()));
+    }
+    indices.resize(count);
+    return indices;
+}
+
 }  // namespace
 
 std::string dashboard_url_for_address(const std::string& ray_address) {
@@ -346,17 +443,7 @@ std::string dashboard_url_for_address(const std::string& ray_address) {
 
 ClusterCpus query_cluster_cpus(const std::string& dashboard_url) {
     const DashboardUrl url = parse_dashboard_url(dashboard_url);
-    const HttpReply reply = http_get(url, "/nodes?view=summary", read_auth_token());
-    if (reply.status == 401 || reply.status == 403) {
-        throw std::runtime_error("Ray dashboard at " + url.base + " rejected the request (HTTP " +
-                                 std::to_string(reply.status) +
-                                 "): set RAY_AUTH_TOKEN, RAY_AUTH_TOKEN_PATH or ~/.ray/auth_token to the cluster "
-                                 "token, or pass --cluster-cpus N");
-    }
-    if (reply.status != 200) {
-        throw std::runtime_error("Ray dashboard at " + url.base + " answered HTTP " +
-                                 std::to_string(reply.status) + " to /nodes?view=summary");
-    }
+    const HttpReply reply = fetch_node_summary(url);
     ClusterCpus result;
     result.dashboard = url.base;
     try {
@@ -373,6 +460,85 @@ ClusterCpus query_cluster_cpus(const std::string& dashboard_url) {
                                  " report no CPU resource; pass --cluster-cpus N");
     }
     return result;
+}
+
+std::vector<ClusterNode> parse_cluster_nodes_summary(const std::string& body) {
+    std::vector<ClusterNode> nodes;
+    for (const std::string& node_json : summary_nodes(body)) {
+        const DocumentBatch::Record node = decode_json_object(node_json);
+        // A node without a raylet object is not ALIVE, as in alive_resource_in_summary.
+        const std::string* raylet_fragment = fragment_of(node, "raylet");
+        if (raylet_fragment == nullptr || raylet_fragment->empty() || (*raylet_fragment)[0] != '{') {
+            continue;
+        }
+        const DocumentBatch::Record raylet = decode_json_object(*raylet_fragment);
+        const std::string* state = fragment_of(raylet, "state");
+        if (state == nullptr || string_of(*state, "raylet.state") != "ALIVE") {
+            continue;
+        }
+        const std::string* id_fragment = fragment_of(raylet, "nodeId");
+        if (id_fragment == nullptr) {
+            throw std::runtime_error("an ALIVE node has no raylet.nodeId");
+        }
+        ClusterNode cluster_node;
+        cluster_node.node_id = string_of(*id_fragment, "raylet.nodeId");
+        const std::string* address = fragment_of(raylet, "nodeManagerAddress");
+        if (address == nullptr || *address == "null") {
+            address = fragment_of(node, "ip");
+        }
+        if (address == nullptr || *address == "null") {
+            throw std::runtime_error("ALIVE node " + cluster_node.node_id +
+                                     " has no IP (raylet.nodeManagerAddress or ip)");
+        }
+        cluster_node.ip = string_of(*address, "node " + cluster_node.node_id + " IP");
+        if (cluster_node.ip.empty()) {
+            throw std::runtime_error("ALIVE node " + cluster_node.node_id + " has an empty IP");
+        }
+        const std::string* resources = fragment_of(raylet, "resourcesTotal");
+        if (resources != nullptr && *resources != "null") {
+            const DocumentBatch::Record totals = object_of(*resources, "raylet.resourcesTotal");
+            cluster_node.cpus = number_field(totals, "CPU", 0.0, "raylet.resourcesTotal.CPU");
+            cluster_node.gpus = number_field(totals, "GPU", 0.0, "raylet.resourcesTotal.GPU");
+        }
+        if (cluster_node.gpus < 0.0 || cluster_node.gpus != std::floor(cluster_node.gpus)) {
+            throw std::runtime_error("node " + cluster_node.node_id + " reports " + std::to_string(cluster_node.gpus) +
+                                     " GPUs, not a whole number");
+        }
+        cluster_node.gpu_indices =
+            gpu_indices_of(node, cluster_node.node_id, static_cast<std::size_t>(cluster_node.gpus));
+        nodes.push_back(cluster_node);
+    }
+    if (nodes.empty()) {
+        throw std::runtime_error("the dashboard reports no live node");
+    }
+    return nodes;
+}
+
+std::vector<ClusterNode> query_cluster_nodes(const std::string& dashboard_url) {
+    const DashboardUrl url = parse_dashboard_url(dashboard_url);
+    const HttpReply reply = fetch_node_summary(url);
+    try {
+        return parse_cluster_nodes_summary(reply.body);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("cannot read the node summary from " + url.base + ": " + error.what());
+    }
+}
+
+NodePin node_pin_for(const std::vector<ClusterNode>& nodes, const std::string& node_id) {
+    for (const ClusterNode& node : nodes) {
+        if (node.node_id != node_id) {
+            continue;
+        }
+        if (node.ip.empty()) {
+            throw std::runtime_error("node " + node_id + " has no IP, so its node resource cannot pin an actor");
+        }
+        NodePin pin;
+        pin.resource = std::string(kNodeResourcePrefix) + node.ip;
+        pin.amount = kNodePinAmount;
+        return pin;
+    }
+    throw std::runtime_error("node " + node_id +
+                             " is not a node of the Ray cluster, so an actor cannot be pinned to it");
 }
 
 }  // namespace curator

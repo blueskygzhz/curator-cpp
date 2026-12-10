@@ -3,6 +3,8 @@
 
 #include "ray_actor_runtime.h"
 
+#include "cluster_cpus.h"
+
 #include "curator/backends/pipeline_spec.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
 
@@ -58,11 +60,12 @@ bool key_less(const std::vector<std::size_t>& a, const std::vector<std::size_t>&
 }  // namespace
 
 RayActorRuntime::RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s,
-                                 ActorDeathPolicy actor_death)
+                                 ActorDeathPolicy actor_death, std::vector<ClusterNode> cluster_nodes)
     : stages_(std::move(stages)),
       stall_timeout_s_(stall_timeout_s),
       actor_death_(actor_death),
-      counters_(stages_.size()) {
+      counters_(stages_.size()),
+      cluster_nodes_(std::move(cluster_nodes)) {
     if (!(stall_timeout_s_ > 0.0)) {
         throw std::invalid_argument("stall timeout must be positive");
     }
@@ -117,8 +120,15 @@ std::size_t RayActorRuntime::stage_of_worker(const std::string& worker_id) const
 
 ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std::string& worker_id,
                                                     long long generation,
-                                                    const std::map<std::string, std::string>& env_vars) {
+                                                    const std::map<std::string, std::string>& env_vars,
+                                                    const std::string& node) {
     const RayStageActorSpec& spec = stages_[stage];
+    // The pin comes first: a node that is not a Ray node throws here, before any actor is created.
+    NodePin pin;
+    const bool pinned = !cluster_nodes_.empty();
+    if (pinned) {
+        pin = node_pin_for(cluster_nodes_, node);
+    }
     auto creator = ray::Actor(StageActor::FactoryCreate);
     creator.SetName(actor_name_for(worker_id, generation)).SetMaxRestarts(0);
     if (spec.max_concurrency > 1) {
@@ -128,6 +138,11 @@ ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std
     creator.SetResource("CPU", spec.cpus);
     if (spec.gpus > 0) {
         creator.SetResource("GPU", spec.gpus);
+    }
+    if (pinned) {
+        // upstream actor_pool.py 716-727 (NodeAffinitySchedulingStrategy(node_id, soft=False)): the node's own resource
+        // at a sliver lets only that node run the actor.
+        creator.SetResource(pin.resource, pin.amount);
     }
     if (spec.has_runtime_env || !env_vars.empty()) {
         ray::RuntimeEnv runtime_env;
@@ -162,33 +177,19 @@ ActorHandle RayActorRuntime::create_actor_with_env(const std::string& worker_id,
         throw std::logic_error("actor " + worker_id + " already exists");
     }
     const std::size_t stage = stage_of_worker(worker_id);
-    const RayStageActorSpec& spec = stages_[stage];
-    if (!node.empty()) {
-        if (spec.gpus > 0) {
-            // upstream actor_pool.py 716-727 pins the actor to its allocation node. The Ray C++ API cannot, and this
-            // actor's CUDA_VISIBLE_DEVICES names GPUs of that node, so it must not start on another one.
-            const auto visible = env_vars.find("CUDA_VISIBLE_DEVICES");
-            std::ostringstream message;
-            message << spec.pool_name << ": actor " << worker_id << " needs " << spec.gpus << " GPU(s) on node " << node
-                    << " (CUDA_VISIBLE_DEVICES=" << (visible == env_vars.end() ? "<unset>" : visible->second)
-                    << "), but the Ray C++ API has no node affinity (ray::ActorCreator has SetResource, "
-                       "SetPlacementGroup and SetRuntimeEnv only), so the actor cannot be placed on its allocation "
-                       "node; GPU stages do not run on the loop path (use --executor pools)";
-            throw std::runtime_error(message.str());
-        }
-        // A CPU actor's node is the scheduler's node name, which is not a Ray node; Ray places the actor.
-        if (!node_note_printed_) {
-            node_note_printed_ = true;
-            std::cerr << "curator-ray-api: node placement is not enforced for CPU actors: the Ray C++ API has no node "
-                         "affinity, so Ray places each actor (scheduler node names such as '"
-                      << node << "' are not Ray nodes)\n";
-        }
+    if (cluster_nodes_.empty() && !node.empty() && !node_note_printed_) {
+        // Virtual nodes: the node names are not Ray nodes, so Ray places the actor (the driver refuses GPU stages here).
+        node_note_printed_ = true;
+        std::cerr << "curator-ray-api: node placement is not enforced: the cluster nodes are virtual (--num-nodes, "
+                     "--cluster-cpus or --cluster-gpus was given), so Ray places each actor (scheduler node '"
+                  << node << "' is not a Ray node)\n";
     }
     Actor actor;
     actor.stage = stage;
     actor.generation = 0;
     actor.env_vars = env_vars;
-    actor.handle = spawn(stage, worker_id, 0, env_vars);
+    actor.node = node;
+    actor.handle = spawn(stage, worker_id, 0, env_vars, node);
     actors_[worker_id] = actor;
     const ActorHandle handle = new_handle();
     actor_workers_[handle] = worker_id;
@@ -200,7 +201,7 @@ void RayActorRuntime::replace_actor(const std::string& worker_id) {
     Actor& actor = actors_.at(worker_id);
     actor.handle.Kill();
     actor.generation += 1;
-    actor.handle = spawn(actor.stage, worker_id, actor.generation, actor.env_vars);
+    actor.handle = spawn(actor.stage, worker_id, actor.generation, actor.env_vars, actor.node);
     counters_[actor.stage].actor_restarts += 1;
 }
 

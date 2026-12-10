@@ -155,6 +155,12 @@ if(BUILD_TESTING)
     add_executable(curator-ray-package-tests tests/ray_package_test.cc)
     target_link_libraries(curator-ray-package-tests PRIVATE curator::curator)
     add_test(NAME curator.ray_package COMMAND curator-ray-package-tests)
+    # Node discovery (the dashboard's node summary) and the node pin of curator-ray-api: the parser and the pin function
+    # of src/ray_api/cluster_cpus.cc, compiled here directly, so no Ray runtime is needed.
+    add_executable(curator-ray-cluster-nodes-tests tests/ray_cluster_nodes_test.cc src/ray_api/cluster_cpus.cc)
+    target_include_directories(curator-ray-cluster-nodes-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ray_api")
+    target_link_libraries(curator-ray-cluster-nodes-tests PRIVATE curator::curator)
+    add_test(NAME curator.ray_cluster_nodes COMMAND curator-ray-cluster-nodes-tests)
     add_executable(curator-stage-registry-tests tests/stage_registry_test.cc)
     target_link_libraries(curator-stage-registry-tests PRIVATE curator::curator)
     add_test(NAME curator.stage_registry COMMAND curator-stage-registry-tests)

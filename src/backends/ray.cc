@@ -946,15 +946,22 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         std::cerr << "curator-ray-api: loop execution mode " << (serving ? "SERVING" : batch_mode ? "BATCH" : "STREAMING")
                   << "\n";
     }
+    // With cluster_nodes the scheduler's nodes are the cluster's Ray nodes and every actor is pinned to its node
+    // (RayActorRuntime). Without them the nodes are virtual, actors are not pinned, and a GPU stage would get GPU indices
+    // of nodes it may not run on: such a run is refused before it starts.
+    const bool real_nodes = !options_.cluster_nodes.empty();
     for (const StagePlan& plan : plans) {
-        // GPU stages are allocated GPUs like any stage (the allocator and the pool's CUDA_VISIBLE_DEVICES). Placing
-        // their actors needs node affinity, which the Ray C++ API lacks: RayActorRuntime refuses them (see
-        // ray_actor_runtime.h), so the run fails there with that reason.
         if (serving && plan.barrier) {
             throw std::invalid_argument(plan.name + " is a barrier stage: a serving run has no whole input to merge");
         }
+        if (!real_nodes && plan.resources.gpus > 0) {
+            throw std::invalid_argument(
+                plan.name + " needs GPUs, but the loop's nodes are virtual (--num-nodes, --cluster-cpus or --cluster-gpus "
+                            "was given), so its actor cannot be pinned to the node its GPUs are on: run without those "
+                            "options, so the loop reads the cluster's real nodes from the dashboard, or use --executor pools");
+        }
     }
-    if (options_.cluster_cpus <= 0) {
+    if (options_.cluster_cpus <= 0 && !real_nodes) {
         throw std::invalid_argument(
             "the loop needs the cluster's CPUs to size the pools: set cluster_cpus (--cluster-cpus, or let the driver "
             "read them from the dashboard)");
@@ -1032,32 +1039,63 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         actor_specs.push_back(actor);
     }
 
-    // The cluster as the scheduler sees it: the declared CPUs and GPUs split over node_count nodes, each node's CPU
-    // share cut to an integer after cpu_allocation_percentage (upstream make_cluster_resources_for_ray_cluster). Every
-    // node gets the same number of GPUs, indexed 0..n-1. The GPUs are virtual: they are only ever used for allocation
-    // accounting, since GPU actors are refused where they would be placed (RayActorRuntime).
+    // The cluster as the scheduler sees it. With cluster_nodes (the real nodes, read from the dashboard) each node is named
+    // by its Ray node id, so an allocation names a node its actors can be pinned to (actor_pool.py 716-727). Its CPUs
+    // are its own, cut to an integer after cpu_allocation_percentage (upstream make_cluster_resources_for_ray_cluster),
+    // and its GPUs are the hardware indices the dashboard reports, which CUDA_VISIBLE_DEVICES names.
+    // Without them the nodes are virtual: the declared CPUs and GPUs split over node_count nodes named node-0..n-1, each
+    // node with the same number of GPUs, indexed 0..n-1. Those GPUs are only used for allocation accounting (a GPU stage
+    // is refused before the run, above).
     std::map<std::string, scheduling::NodeResources> node_map;
-    const double per_node_cpus = options_.cluster_cpus / static_cast<double>(options_.node_count);
-    const double node_cpus =
-        static_cast<double>(static_cast<long long>(per_node_cpus * pipeline_.cpu_allocation_percentage));
-    const double per_node_gpus = options_.cluster_gpus / static_cast<double>(options_.node_count);
-    if (per_node_gpus != std::floor(per_node_gpus)) {
-        throw std::invalid_argument("--cluster-gpus " + py_float_repr(options_.cluster_gpus) +
-                                    " does not split evenly over " + std::to_string(options_.node_count) +
-                                    " node(s)");
-    }
-    if (per_node_gpus > 256) {
-        throw std::invalid_argument("more than 256 GPUs per node (GPU indices are one byte): raise --num-nodes");
-    }
-    for (long long n = 0; n < options_.node_count; ++n) {
-        const std::string name = "node-" + std::to_string(n);
-        std::vector<scheduling::GpuResources> gpus;
-        for (long long g = 0; g < static_cast<long long>(per_node_gpus); ++g) {
-            gpus.push_back(scheduling::GpuResources(static_cast<std::uint8_t>(g), scheduling::Uuid::new_v4(),
-                                                    scheduling::FixedUtil::zero()));
+    if (real_nodes) {
+        for (const ClusterNode& node : options_.cluster_nodes) {
+            std::vector<scheduling::GpuResources> gpus;
+            for (const int index : node.gpu_indices) {
+                if (index < 0 || index > 255) {
+                    throw std::invalid_argument("node " + node.node_id + " reports GPU index " + std::to_string(index) +
+                                                ": GPU indices are one byte");
+                }
+                gpus.push_back(scheduling::GpuResources(static_cast<std::uint8_t>(index), scheduling::Uuid::new_v4(),
+                                                        scheduling::FixedUtil::zero()));
+            }
+            const double node_cpus =
+                static_cast<double>(static_cast<long long>(node.cpus * pipeline_.cpu_allocation_percentage));
+            node_map.emplace(node.node_id, scheduling::NodeResources(scheduling::FixedUtil::from_num(0.0),
+                                                                     scheduling::FixedUtil::from_num(node_cpus), gpus,
+                                                                     node.node_id));
         }
-        node_map.emplace(name, scheduling::NodeResources(scheduling::FixedUtil::from_num(0.0),
-                                                         scheduling::FixedUtil::from_num(node_cpus), gpus, name));
+    } else {
+        const double per_node_cpus = options_.cluster_cpus / static_cast<double>(options_.node_count);
+        const double node_cpus =
+            static_cast<double>(static_cast<long long>(per_node_cpus * pipeline_.cpu_allocation_percentage));
+        const double per_node_gpus = options_.cluster_gpus / static_cast<double>(options_.node_count);
+        if (per_node_gpus != std::floor(per_node_gpus)) {
+            throw std::invalid_argument("--cluster-gpus " + py_float_repr(options_.cluster_gpus) +
+                                        " does not split evenly over " + std::to_string(options_.node_count) +
+                                        " node(s)");
+        }
+        if (per_node_gpus > 256) {
+            throw std::invalid_argument("more than 256 GPUs per node (GPU indices are one byte): raise --num-nodes");
+        }
+        for (long long n = 0; n < options_.node_count; ++n) {
+            const std::string name = "node-" + std::to_string(n);
+            std::vector<scheduling::GpuResources> gpus;
+            for (long long g = 0; g < static_cast<long long>(per_node_gpus); ++g) {
+                gpus.push_back(scheduling::GpuResources(static_cast<std::uint8_t>(g), scheduling::Uuid::new_v4(),
+                                                        scheduling::FixedUtil::zero()));
+            }
+            node_map.emplace(name, scheduling::NodeResources(scheduling::FixedUtil::from_num(0.0),
+                                                             scheduling::FixedUtil::from_num(node_cpus), gpus, name));
+        }
+    }
+    if (options_.verbose) {
+        if (real_nodes) {
+            std::cerr << "curator-ray-api: loop nodes: " << options_.cluster_nodes.size()
+                      << " real node(s) of the cluster, each actor pinned to its node\n";
+        } else {
+            std::cerr << "curator-ray-api: loop nodes: " << options_.node_count
+                      << " virtual node(s), actors are not pinned\n";
+        }
     }
     const scheduling::ClusterResources cluster(std::move(node_map));
     scheduling::WorkerAllocator allocator(cluster);
@@ -1066,7 +1104,8 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         std::cerr << "curator-ray-api: non-upstream: retry on actor death (--actor-death retry): a call whose actor "
                      "died is resubmitted to a replacement actor (a bounded number of times per call)\n";
     }
-    RayActorRuntime runtime(actor_specs, options_.stall_timeout_s, options_.actor_death);
+    RayActorRuntime runtime(actor_specs, options_.stall_timeout_s, options_.actor_death,
+                            real_nodes ? options_.cluster_nodes : std::vector<ClusterNode>());
     streaming::LoopPipelineSpec loop;
     loop.pipeline = pipeline_spec;
     for (std::size_t i = 0; i < batches.size(); ++i) {

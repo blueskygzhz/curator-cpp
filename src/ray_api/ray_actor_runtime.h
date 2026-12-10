@@ -35,16 +35,20 @@
 //
 // Placement and GPUs, against upstream actor_pool.py 659-740:
 //   * Node affinity (upstream 716-727: NodeAffinitySchedulingStrategy(node_id, soft=False)). The Ray C++ API has no
-//     node affinity: ray::ActorCreator offers SetResource, SetPlacementGroup and SetRuntimeEnv only (ray/api/
-//     actor_creator.h). So a CPU actor's node is not enforced: Ray places it, and a one-time note says so on stderr.
-//     A GPU actor whose stage needs GPUs is refused with an error when its node is given (create_actor_with_env),
-//     because its CUDA_VISIBLE_DEVICES names GPUs of its allocation node, which Ray could place it away from.
+//     affinity strategy, but every Ray node has the resource "node:<ip>" (value 1.0; ray/_private/
+//     resource_and_label_spec.py 249). An actor that requests SetResource("node:<ip>", 0.001) can only run on that node,
+//     the same hard pin. The allocation's node is a Ray node id of the cluster (cluster_nodes, read from the dashboard
+//     by the driver; cluster_cpus.h node_pin_for). The pin is set in spawn, so a replacement actor (replace_actor) is
+//     pinned to the same node. An allocation node that is not a Ray node is an error, not a silent placement.
+//     With virtual nodes (cluster_nodes empty: --num-nodes, --cluster-cpus or --cluster-gpus given) no actor is pinned:
+//     Ray places it, and a one-time note says so on stderr. The driver refuses GPU stages on virtual nodes before the
+//     run (ray.cc), since their GPU indices would name GPUs of whichever node Ray picked.
 //   * CUDA_VISIBLE_DEVICES (upstream 673 and 700-703): the pool computes it from the allocation's GPU indices and
-//     RayActorRuntime puts it in the actor's runtime env. Only CPU actors reach Ray with it (""): a GPU actor is
-//     refused above, so the GPU indices never name GPUs of a node the actor was not placed on. The Ray driver sets
-//     RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 for the job (ray.cc init), which upstream requires (stage_worker.py
-//     380-430 raises without it). The Python "no GPUs visible" check of stage_worker.py has no counterpart here: the
-//     C++ StageActor does not run it.
+//     RayActorRuntime puts it in the actor's runtime env. On the real nodes the indices are the GPUs of the node the
+//     actor is pinned to (the dashboard's GPU list, cluster_cpus.h gpu_indices). A CPU actor gets "". The Ray driver
+//     sets RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 for the job (ray.cc init), which upstream requires
+//     (stage_worker.py 380-430 raises without it). The Python "no GPUs visible" check of stage_worker.py has no
+//     counterpart here: the C++ StageActor does not run it.
 //   * num_cpus (upstream 716-727 passes num_cpus=0): not aligned. The actor here requests its stage's CPUs as a Ray
 //     resource (SetResource("CPU")), as the scheduler's accounting has always done in this port.
 // Not supported by the Ray C++ API, so not done here: ray.cancel (work stealing is off by default, so the pools
@@ -101,7 +105,10 @@ class RayActorRuntime : public cosmos_xenna::ray_utils::ActorRuntime {
 public:
     // stall_timeout_s: a call with no result after this long counts as lost (see the header comment).
     // actor_death: what a lost call does (see ActorDeathPolicy).
-    RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s, ActorDeathPolicy actor_death);
+    // cluster_nodes: the Ray nodes an actor's allocation node must name (see "Placement and GPUs"); empty means virtual
+    // nodes, and no actor is pinned.
+    RayActorRuntime(std::vector<RayStageActorSpec> stages, double stall_timeout_s, ActorDeathPolicy actor_death,
+                    std::vector<ClusterNode> cluster_nodes = std::vector<ClusterNode>());
     // Kills every actor that is still alive.
     ~RayActorRuntime() override;
 
@@ -119,7 +126,8 @@ public:
 
     // cosmos_xenna::ray_utils::ActorRuntime.
     cosmos_xenna::ray_utils::ActorHandle create_actor(const std::string& worker_id, const std::string& node) override;
-    // Refuses a GPU actor when a node is given (see the header comment); see the .cc for the CPU case.
+    // Pins the actor to `node` when the runtime has cluster nodes, and throws when `node` is not one of them (see the
+    // header comment). With virtual nodes the actor is not pinned.
     cosmos_xenna::ray_utils::ActorHandle create_actor_with_env(
         const std::string& worker_id, const std::string& node,
         const std::map<std::string, std::string>& env_vars) override;
@@ -176,6 +184,8 @@ private:
         ray::ActorHandle<StageActor> handle;
         // The pool's env_vars for the actor, kept so a replacement starts with the same environment.
         std::map<std::string, std::string> env_vars;
+        // The allocation's node, kept so a replacement is pinned to the same node.
+        std::string node;
     };
 
     static constexpr int kMaxCallRetries = 2;
@@ -188,7 +198,7 @@ private:
     ObjectHandle new_handle();
     std::size_t stage_of_worker(const std::string& worker_id) const;
     ray::ActorHandle<StageActor> spawn(std::size_t stage, const std::string& worker_id, long long generation,
-                                       const std::map<std::string, std::string>& env_vars);
+                                       const std::map<std::string, std::string>& env_vars, const std::string& node);
     void replace_actor(const std::string& worker_id);
     ObjectHandle submit_chunk(Task* task, const std::string& worker_id, std::size_t stage, std::string input,
                               std::vector<std::size_t> key);
@@ -203,13 +213,15 @@ private:
     double stall_timeout_s_;
     ActorDeathPolicy actor_death_;
     std::vector<RayStageCounters> counters_;
+    // The Ray nodes actors are pinned to; empty for virtual nodes.
+    std::vector<ClusterNode> cluster_nodes_;
     ObjectHandle next_handle_ = 1;
     std::map<ObjectHandle, Sample> samples_;
     std::map<ObjectHandle, Call> calls_;
     std::map<ObjectHandle, Task> tasks_;
     std::map<std::string, Actor> actors_;
     std::map<ObjectHandle, std::string> actor_workers_;
-    // The one-time stderr note that CPU actors are placed by Ray, not on their node (see create_actor_with_env).
+    // The one-time stderr note that actors are placed by Ray, not on their node, with virtual nodes (see create_actor_with_env).
     bool node_note_printed_ = false;
 };
 

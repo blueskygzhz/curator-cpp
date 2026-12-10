@@ -115,8 +115,9 @@ struct StagePlan {
 };
 
 // Builds the stage from the registry to validate its config and read its sizing, then derives the
-// plan. node_count feeds num_workers_per_node (the C++ Ray API has no node list, so the cluster size
-// is a driver option). Throws std::invalid_argument for an unknown class, a bad config, or the
+// plan. node_count feeds num_workers_per_node (the driver sets it to the number of live nodes when it reads them from
+// the dashboard, see RayExecutorOptions::cluster_nodes; otherwise it is the virtual node count). Throws
+// std::invalid_argument for an unknown class, a bad config, or the
 // worker-sizing conflicts upstream's XennaExecutor.execute() rejects.
 std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long long node_count);
 
