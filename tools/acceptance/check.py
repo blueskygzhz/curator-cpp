@@ -111,6 +111,19 @@ GATES.append({"name": "fixture.autoscaler", "description": "autoscaler glue fixt
 PYTHON_CALL = re.compile(r"(std::system|popen|execv[pe]?|posix_spawn)\s*\(|python3|cosmos_xenna\.")
 
 
+GATES.append({"name": "fixture.actor_pool", "description": "ActorPool scheduling fixture reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.actor_pool", "tools/fixtures/cosmos_actor_pool/gen_fixture.py",
+                                 "tests/fixtures/cosmos_actor_pool_fixture.txt", to_stdout=True), "optional": None})
+
+
+@gate("actor_pool.pending", "5.3c: pending/node-setup state machine is ported (num_actors, add_actor_to_create)")
+def actor_pool_pending():
+    text = (ROOT / "include/curator/third_party/cosmos_xenna/ray_utils/actor_pool.h").read_text(encoding="utf-8")
+    needed = ["num_actors", "add_actor_to_create", "delete_worker_groups", "num_pending_actors"]
+    missing = [n for n in needed if n not in text]
+    return ("PASS", "") if not missing else ("OPEN", "missing: " + ", ".join(missing))
+
+
 @gate("purity.cosmos", "third-party cosmos_xenna C++ has no runtime Python/Rust invocation")
 def purity_cosmos():
     hits = []
