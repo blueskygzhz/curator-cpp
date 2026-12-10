@@ -193,6 +193,39 @@ def cluster_recovery():
     return ("PASS", summary[-1] if summary else "") if code == 0 else ("FAIL", out[-300:])
 
 
+@gate("cluster.job", "curator-ray job (C++ entrypoint, fpp=1, local and upload modes) matches the CLI per partition",
+      optional="cluster")
+def cluster_job():
+    host = os.environ.get("CURATOR_CLUSTER")
+    if not host:
+        return "FAIL", "set --cluster HOST:PORT"
+    ref_dir = pathlib.Path("/tmp/job_base")
+    inp = ref_dir / "in"
+    if not inp.is_dir():
+        return "FAIL", "missing /tmp/job_base/in (build the job baseline first)"
+    cmd_tail = ["--", "score-filter", "--filter", "word-count", "--min", "2", "--score-field", "wc",
+                "--output-field", "id", "--output-field", "text", "--output-field", "wc"]
+    for mode in ("local", "upload"):
+        out = pathlib.Path(tempfile.mkdtemp()) / "out"
+        args = [str(BUILD / "curator-ray"), "--dashboard", "http://127.0.0.1:8265", "--mode", mode,
+                "--ray-exec", str(RAYAPI / "curator-ray-exec"), "--input-dir", str(inp),
+                "--output-dir", str(out), "--files-per-partition", "1",
+                "--curator-cpp", str(BUILD / "curator-cpp")] + cmd_tail
+        env = dict(os.environ, RAY_AUTH_MODE="token",
+                   RAY_AUTH_TOKEN=pathlib.Path.home().joinpath(".ray/auth_token").read_text().strip())
+        code, text = run(args, env=env, timeout=1200)
+        if code:
+            return "FAIL", f"{mode}: exit {code}: {text[-200:]}"
+        for i in range(4):
+            ref = pathlib.Path(tempfile.mkdtemp()) / "ref.jsonl"
+            cli = subprocess.run([str(BUILD / "curator-cpp")] + cmd_tail[1:] + ["--input", str(inp / f"part-0{i}.jsonl")],
+                                 capture_output=True)
+            got = (out / f"part-0000{i}.jsonl").read_bytes() if (out / f"part-0000{i}.jsonl").exists() else b""
+            if got != cli.stdout:
+                return "FAIL", f"{mode}: partition {i} differs from CLI"
+    return "PASS", "local and upload: 4/4 partitions byte-identical"
+
+
 @gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
 def cluster_wide():
     return cluster_compare("wide")
