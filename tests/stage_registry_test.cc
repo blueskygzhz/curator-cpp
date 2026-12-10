@@ -51,8 +51,9 @@ std::string serialise(const curator::DocumentBatch& batch) {
 
 void check_registered_names() {
     const std::vector<std::string> names = curator::registered_stage_names();
-    const std::vector<std::string> expected = {"DocumentJoiner", "DocumentSplitter", "ExactDuplicates",
-                                               "Modify", "ScoreFilter", "TextLengthFilter"};
+    const std::vector<std::string> expected = {"AddId", "DocumentJoiner", "DocumentSplitter",
+                                               "ExactDuplicates", "Filter", "JsonlReader", "Modify",
+                                               "ScoreFilter", "TextLengthFilter"};
     check(names == expected, "registered names must be sorted and complete");
 }
 
@@ -536,6 +537,211 @@ void check_modify() {
 
 }  // namespace
 
+void check_add_id() {
+    // AddId: the registry stage must number the rows exactly as the direct module call does, under the
+    // root task id "0" the barrier stage runs with (modules_stages.cc explains the choice).
+    std::shared_ptr<curator::ProcessingStage> stage =
+        curator::build_stage("AddId", "{\"id_field\": \"uid\", \"id_prefix\": \"run\"}");
+    check(stage->class_name() == "AddId", "class_name must be AddId");
+    check(stage->name() == "add_id", "AddId must keep upstream's default name add_id");
+    check(stage->is_barrier(), "AddId must be a barrier: its ids number the whole input");
+
+    const std::string input = "{\"text\":\"a\",\"id\":1}\n{\"text\":\"b\"}\n{\"text\":\"c\",\"id\":3}\n";
+    curator::DocumentBatch direct_input = parse(input);
+    curator::AddId direct;
+    direct.id_field = "uid";
+    direct.has_id_prefix = true;
+    direct.id_prefix = "run";
+    const std::vector<std::string> expected_ids =
+        direct.make_ids(direct_input.columns, direct_input.records.size(), "0");
+    check(expected_ids == std::vector<std::string>({"run_0_0", "run_0_1", "run_0_2"}),
+          "the direct make_ids values must be the prefixed root-task ids");
+
+    const curator::DocumentBatch out = stage->process_data(parse(input));
+    check(out.columns == std::vector<std::string>({"text", "id", "uid"}),
+          "the id column must be appended after the existing columns");
+    check(out.records.size() == expected_ids.size(), "AddId must keep every row");
+    for (std::size_t row = 0; row < out.records.size(); ++row) {
+        check(out.records[row].at("uid") == curator::encode_json_string(expected_ids[row]),
+              "registry AddId ids must equal the direct make_ids values");
+    }
+
+    // Without a prefix the ids are "0_<row>"; an empty prefix counts as none, like upstream's truthiness test.
+    for (const char* config : {"{\"id_field\": \"uid\"}", "{\"id_field\": \"uid\", \"id_prefix\": null}",
+                               "{\"id_field\": \"uid\", \"id_prefix\": \"\"}"}) {
+        const curator::DocumentBatch unprefixed = curator::build_stage("AddId", config)->process_data(parse(input));
+        check(unprefixed.records[2].at("uid") == "\"0_2\"", std::string("no prefix must give 0_<row> for ") + config);
+    }
+
+    // overwrite: an existing column is replaced in place; without it the module's ValueError message stands.
+    const std::string with_id = "{\"id\":\"old\",\"text\":\"a\"}\n{\"id\":\"old\",\"text\":\"b\"}\n";
+    const curator::DocumentBatch replaced = curator::build_stage(
+        "AddId", "{\"id_field\": \"id\", \"overwrite\": true}")->process_data(parse(with_id));
+    check(serialise(replaced) == "{\"id\":\"0_0\",\"text\":\"a\"}\n{\"id\":\"0_1\",\"text\":\"b\"}\n",
+          "overwrite must keep the column position and replace the values");
+    bool rejected = false;
+    try {
+        curator::build_stage("AddId", "{\"id_field\": \"id\"}")->process_data(parse(with_id));
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()) ==
+                   "Column 'id' already exists. Set overwrite=True to replace it.";
+    }
+    check(rejected, "an existing id column without overwrite must raise the upstream message");
+
+    check(throws_invalid_argument([] { curator::build_stage("AddId", "{\"id_prefix\": \"p\"}"); }),
+          "AddId requires id_field");
+    check(throws_invalid_argument([] { curator::build_stage("AddId", "{\"id_field\": \"u\", \"bogus\": 1}"); }),
+          "unknown AddId config keys must be rejected");
+    check(throws_invalid_argument([] { curator::build_stage("AddId", "{\"id_field\": \"u\", \"overwrite\": 1}"); }),
+          "overwrite must be a boolean");
+}
+
+void check_jsonl_reader() {
+    // JsonlReader: the per-batch part of the upstream reader is the column selection, which read_jsonl
+    // with fields performs. The registry stage must produce the same batch.
+    const std::string input =
+        "{\"text\":\"a\",\"id\":1,\"extra\":\"x\"}\n{\"text\":\"b\",\"id\":2,\"extra\":\"y\"}\n";
+    const std::vector<std::string> fields = {"id", "text", "absent"};
+    std::istringstream direct_input(input);
+    const std::string direct = serialise(curator::read_jsonl(direct_input, fields));
+
+    std::shared_ptr<curator::ProcessingStage> stage =
+        curator::build_stage("JsonlReader", "{\"fields\": [\"id\", \"text\", \"absent\"]}");
+    check(stage->class_name() == "JsonlReader", "class_name must be JsonlReader");
+    check(stage->name() == "jsonl_reader", "JsonlReader must keep upstream's default name jsonl_reader");
+    check(stage->is_barrier(), "JsonlReader must be a barrier: the column check is made over the input");
+    check(serialise(stage->process_data(parse(input))) == direct,
+          "JsonlReader must project exactly like read_jsonl with fields");
+    check(direct == "{\"id\":1,\"text\":\"a\"}\n{\"id\":2,\"text\":\"b\"}\n",
+          "requested columns keep the request order and the extra column is dropped");
+
+    // fields absent or null keeps every column.
+    check(serialise(curator::build_stage("JsonlReader", "{}")->process_data(parse(input))) == serialise(parse(input)),
+          "without fields the batch must pass through unchanged");
+    check(serialise(curator::build_stage("JsonlReader", "{\"fields\": null}")->process_data(parse(input))) ==
+              serialise(parse(input)),
+          "null fields must pass through unchanged");
+
+    // A record without a requested column keeps it absent (null on output), like a missing pandas cell.
+    const std::string sparse = "{\"id\":1,\"text\":\"a\"}\n{\"id\":2}\n";
+    check(serialise(curator::build_stage("JsonlReader", "{\"fields\": [\"id\", \"text\"]}")->process_data(parse(sparse))) ==
+              "{\"id\":1,\"text\":\"a\"}\n{\"id\":2,\"text\":null}\n",
+          "a missing requested column must render as null");
+
+    check(throws_invalid_argument([&input] {
+              curator::build_stage("JsonlReader", "{\"fields\": [\"nope\"]}")->process_data(parse(input));
+          }),
+          "a batch with none of the requested columns must be rejected");
+    check(throws_invalid_argument([] { curator::build_stage("JsonlReader", "{\"fields\": []}"); }),
+          "an empty fields list must be rejected");
+    check(throws_invalid_argument([] { curator::build_stage("JsonlReader", "{\"fields\": [\"a\", \"a\"]}"); }),
+          "repeated fields must be rejected");
+    check(throws_invalid_argument([] { curator::build_stage("JsonlReader", "{\"read_kwargs\": {}}"); }),
+          "read_kwargs is a file-reader option this port does not take");
+    check(throws_invalid_argument([] { curator::build_stage("JsonlReader", "{\"_generate_ids\": true}"); }),
+          "the ID-generator options are not supported");
+}
+
+void check_filter() {
+    // Filter: the existing score column is filtered with the same DocumentFilter the CLI builds. The direct
+    // stages::Filter over make_document_filter is the oracle.
+    const std::string input =
+        "{\"text\":\"one two three\",\"id\":1,\"wc\":3,\"mw\":3.5}\n"
+        "{\"text\":\"a\",\"id\":2,\"wc\":1,\"mw\":2.0}\n"
+        "{\"text\":\"a b c d e\",\"id\":3,\"wc\":5,\"mw\":4.5}\n";
+
+    curator::DocumentFilterOptions options;
+    options.name = "word-count";
+    options.minimum = "2";
+    options.maximum = "3";
+    const curator::stages::Filter direct(curator::make_document_filter(options, "en"), "wc");
+    std::shared_ptr<curator::ProcessingStage> stage = curator::build_stage(
+        "Filter", "{\"filter_fn\": {\"filter\": \"word-count\", \"min\": \"2\", \"max\": \"3\"}, \"filter_field\": \"wc\"}");
+    check(stage->class_name() == "Filter", "class_name must be Filter");
+    check(stage->name() == direct.name() && stage->name() == "word_count",
+          "the default name must be the filter's upstream name (word_count)");
+    check(!stage->is_barrier(), "Filter is a per-row stage");
+    const std::string filtered = serialise(stage->process_data(parse(input)));
+    check(filtered == serialise(direct.process(parse(input))), "registry Filter must equal the direct stages::Filter");
+    check(filtered == "{\"text\":\"one two three\",\"id\":1,\"wc\":3,\"mw\":3.5}\n",
+          "word-count 2..3 on the wc column keeps only the in-range row");
+
+    // invert keeps the rejected rows, and equals the direct invert flag.
+    const curator::stages::Filter inverted(curator::make_document_filter(options, "en"), "wc", true);
+    check(serialise(curator::build_stage(
+              "Filter", "{\"filter_fn\": {\"filter\": \"word-count\", \"min\": \"2\", \"max\": \"3\"},"
+                        " \"filter_field\": \"wc\", \"invert\": true}")->process_data(parse(input))) ==
+              serialise(inverted.process(parse(input))),
+          "invert must equal the direct inverted Filter");
+
+    // A list of filters: one filter_field per filter, invert per filter, applied in order.
+    curator::DocumentFilterOptions mean;
+    mean.name = "mean-word-length";
+    mean.minimum = "3";
+    mean.maximum = "4";
+    const curator::stages::Filter chain(
+        std::vector<curator::ScoreFilter::Filter>{curator::make_document_filter(options, "en"),
+                                                   curator::make_document_filter(mean, "en")},
+        std::vector<std::string>{"wc", "mw"}, std::vector<bool>{false, true});
+    std::shared_ptr<curator::ProcessingStage> listed = curator::build_stage(
+        "Filter", "{\"filter_fn\": [{\"filter\": \"word-count\", \"min\": \"2\", \"max\": \"3\"},"
+                  " {\"filter\": \"mean-word-length\", \"min\": \"3\", \"max\": \"4\"}],"
+                  " \"filter_field\": [\"wc\", \"mw\"], \"invert\": [false, true]}");
+    check(listed->name() == chain.name() && listed->name() == "filter_chain_of_word_count_mean_word_length",
+          "a chain must take the upstream chain name");
+    check(serialise(listed->process_data(parse(input))) == serialise(chain.process(parse(input))),
+          "a list of filters must equal the direct chain");
+
+    // Upstream validation: a list of filters needs a list of filter_field names, one per filter; a single
+    // filter takes one field; score_field, invert and lang are not Filter entry keys.
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": [{\"filter\": \"word-count\"}],"
+                                             " \"filter_field\": \"wc\"}");
+          }),
+          "a list of filters with a string filter_field must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": [{\"filter\": \"word-count\"},"
+                                             " {\"filter\": \"long-word\"}], \"filter_field\": [\"wc\"]}");
+          }),
+          "a filter_field list must match the filter count");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\"},"
+                                             " \"filter_field\": [\"a\", \"b\"]}");
+          }),
+          "two filter_field names for one filter must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\", \"score_field\": \"x\"},"
+                                             " \"filter_field\": \"wc\"}");
+          }),
+          "a filter entry must not carry score_field");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\", \"invert\": true},"
+                                             " \"filter_field\": \"wc\"}");
+          }),
+          "a filter entry must not carry invert: the top-level invert is the one flag");
+    check(throws_invalid_argument([] { curator::build_stage("Filter", "{\"filter_field\": \"wc\"}"); }),
+          "Filter requires filter_fn");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\"}}");
+          }),
+          "Filter requires filter_field");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\"},"
+                                             " \"filter_field\": \"wc\", \"bogus\": 1}");
+          }),
+          "unknown Filter config keys must be rejected");
+    check(throws_invalid_argument([] {
+              curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\"},"
+                                             " \"filter_field\": \"wc\", \"invert\": [true, false]}");
+          }),
+          "a single filter takes one invert flag");
+
+    // name is the with_() override; the default is the filter's name.
+    check(curator::build_stage("Filter", "{\"filter_fn\": {\"filter\": \"word-count\"}, \"filter_field\": \"wc\","
+                                         " \"name\": \"length_gate\"}")->name() == "length_gate",
+          "a name key must override the default name");
+}
+
 int main() {
     try {
         check_registered_names();
@@ -552,6 +758,9 @@ int main() {
         check_stage_runtime_env();
         check_pipeline_options();
         check_pipeline_stage_spec();
+        check_add_id();
+        check_jsonl_reader();
+        check_filter();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

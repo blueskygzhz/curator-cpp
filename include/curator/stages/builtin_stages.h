@@ -58,6 +58,44 @@ private:
     double num_workers_per_node_ = 0.0;
 };
 
+// Upstream stages/score_filter Filter: keeps the documents whose existing score column passes the
+// filter(s), without computing a score from the text. Config (JSON object):
+//   {"filter_fn": <DocumentFilterOptions> | [<DocumentFilterOptions>, ...],
+//    "filter_field": "wc" | ["wc", "mean"], "invert": false | [true, false], "verbose": false,
+//    "lang": "en", "name": ...}
+// plus the with_() keys and worker sizing. A DocumentFilterOptions entry is the ScoreFilter one, except
+// that "score_field", "invert" and "lang" are rejected: the score column is "filter_field", inversion is
+// the top-level "invert" and the language is the top-level "lang". The filters run in order on the
+// same batch, through the split stages::Filter of stages/text/filters/score_filter.h (the ScoreFilter
+// module's Filter), so a chain matches ScoreFilter's per-filter application.
+class FilterStage : public ProcessingStage {
+public:
+    explicit FilterStage(const std::string& config_json);
+
+    std::string class_name() const override { return "Filter"; }
+    Resources resources() const override { return resources_; }
+    std::string runtime_env() const override { return runtime_env_; }
+    bool has_batch_size() const override { return has_batch_size_; }
+    long long batch_size() const override { return batch_size_; }
+    bool has_num_workers() const override { return has_num_workers_; }
+    long long num_workers() const override { return num_workers_; }
+    bool has_num_workers_per_node() const override { return has_num_workers_per_node_; }
+    double num_workers_per_node() const override { return num_workers_per_node_; }
+    DocumentBatch process_data(DocumentBatch batch) override;
+
+private:
+    std::unique_ptr<stages::Filter> filter_;
+    std::vector<std::string> filter_fields_;
+    Resources resources_;
+    std::string runtime_env_;
+    bool has_batch_size_ = false;
+    long long batch_size_ = 0;
+    bool has_num_workers_ = false;
+    long long num_workers_ = 0;
+    bool has_num_workers_per_node_ = false;
+    double num_workers_per_node_ = 0.0;
+};
+
 // Upstream stages/text TextLengthFilter: keeps documents whose text length (Unicode code points)
 // is within [min_length, max_length] (inclusive; absent bounds are unbounded). Config:
 // {"min_length": N, "max_length": N, "text_field": "text"} plus the with_() keys.

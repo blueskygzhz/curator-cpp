@@ -12,6 +12,8 @@
 #include "curator/stages/text/io/jsonl.h"
 #include "curator/stages/text/modifiers/modify_spec.h"
 
+#include <algorithm>
+
 namespace curator {
 namespace {
 
@@ -126,6 +128,105 @@ DocumentJoinerStage::DocumentJoinerStage(const std::string& config_json)
 
 DocumentBatch DocumentJoinerStage::process_data(DocumentBatch batch) {
     return joiner_.process(batch, batch.columns);
+}
+
+// ---- AddId --------------------------------------------------------------------------------
+
+// The task id AddId numbers its rows under. Upstream's Task.task_id is the id path the framework
+// assigns at each stage boundary: the parent's id plus this task's position ("0" for the EmptyTask
+// root, "<parent>_<i>" for a 1-to-1 stage, a content hash for a file group). It is not user-settable,
+// and upstream AddId uses it as the uuid part of every id it generates. The Ray path has no task
+// objects: a stage gets only the JSONL text of a batch, so no per-batch id reaches process_data.
+// Two choices were available:
+//   - a per-process counter over the batches a stage has seen: it depends on which actor gets
+//     which sub-batch and on retries, so the ids would change from run to run;
+//   - the global ordinal of the batch. A barrier stage receives exactly one batch, the whole input,
+//     so that ordinal is 0, the same as the root id "0" every upstream task descends from.
+// The second is deterministic, so it is used. Consequence: ids are numbered over the whole input
+// (0..N-1), where upstream numbers each file group's rows from 0 under its own task id. Ids stay
+// unique either way.
+constexpr const char* kAddIdRootTaskId = "0";
+
+AddIdStage::AddIdStage(const std::string& config_json) : ModuleStage("add_id") {
+    apply_common_config("AddId", config_json, {"id_field", "id_prefix", "overwrite"});
+    const stage_detail::StageConfig config("AddId", config_json);
+    if (config.raw("id_field").empty()) {
+        throw std::invalid_argument("AddId config requires 'id_field'");
+    }
+    add_id_.id_field = optional_string(config, "id_field", "");
+    // Upstream: `f"{prefix}_{uuid}" if self.id_prefix else uuid`, so an empty prefix is no prefix.
+    add_id_.id_prefix = optional_string(config, "id_prefix", "");
+    add_id_.has_id_prefix = !add_id_.id_prefix.empty();
+    add_id_.overwrite = config.boolean("overwrite", false);
+}
+
+DocumentBatch AddIdStage::process_data(DocumentBatch batch) {
+    // make_ids raises the upstream ValueError when the column exists and overwrite is false.
+    const std::vector<std::string> ids =
+        add_id_.make_ids(batch.columns, batch.records.size(), kAddIdRootTaskId);
+    const bool present = std::find(batch.columns.begin(), batch.columns.end(), add_id_.id_field) !=
+                         batch.columns.end();
+    if (!present) {
+        batch.columns.push_back(add_id_.id_field);
+    }
+    // Assigning an existing key keeps its position (pandas df[col] = values does the same).
+    for (std::size_t row = 0; row < ids.size(); ++row) {
+        batch.records[row][add_id_.id_field] = encode_json_string(ids[row]);
+    }
+    return batch;
+}
+
+// ---- JsonlReader --------------------------------------------------------------------------
+
+JsonlReaderStage::JsonlReaderStage(const std::string& config_json)
+    : ModuleStage("jsonl_reader") {
+    apply_common_config("JsonlReader", config_json, {"fields"});
+    const stage_detail::StageConfig config("JsonlReader", config_json);
+    if (!config.raw("fields").empty()) {
+        has_fields_ = true;
+        fields_ = config.string_array("fields");
+        if (fields_.empty()) {
+            throw std::invalid_argument("JsonlReader config key 'fields' must not be empty");
+        }
+        for (std::size_t i = 0; i < fields_.size(); ++i) {
+            for (std::size_t j = 0; j < i; ++j) {
+                if (fields_[i] == fields_[j]) {
+                    throw std::invalid_argument("JsonlReader config key 'fields' repeats '" +
+                                                fields_[i] + "'");
+                }
+            }
+        }
+    }
+}
+
+DocumentBatch JsonlReaderStage::process_data(DocumentBatch batch) {
+    if (!has_fields_ || batch.records.empty()) {
+        return batch;
+    }
+    // Requested order, existing columns only (pandas_select_columns / pyarrow select keep the request
+    // order). A record without a requested column keeps it absent, which renders as null.
+    std::vector<std::string> selected;
+    for (const std::string& field : fields_) {
+        if (std::find(batch.columns.begin(), batch.columns.end(), field) != batch.columns.end()) {
+            selected.push_back(field);
+        }
+    }
+    if (selected.empty()) {
+        // Upstream's message (pyarrow_direct reader) with the file path, which a batch does not have.
+        throw std::invalid_argument("No data read from files");
+    }
+    for (auto& record : batch.records) {
+        DocumentBatch::Record projected;
+        for (const std::string& field : selected) {
+            const auto it = record.find(field);
+            if (it != record.end()) {
+                projected[field] = it->second;
+            }
+        }
+        record = std::move(projected);
+    }
+    batch.columns = std::move(selected);
+    return batch;
 }
 
 // ---- Modify -------------------------------------------------------------------------------

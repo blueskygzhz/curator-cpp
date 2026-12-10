@@ -127,6 +127,11 @@ GATES.append({"name": "fixture.batch", "description": "batch run_pipeline fixtur
                                  "tests/fixtures/cosmos_batch_fixture.txt", to_stdout=True), "optional": None})
 
 
+GATES.append({"name": "fixture.stages", "description": "AddId/JsonlReader/Filter upstream fixture reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.stages", "tools/fixtures/cosmos_stages/gen_fixture.py",
+                                 "tests/fixtures/cosmos_stages_fixture.txt", to_stdout=True), "optional": None})
+
+
 @gate("actor_pool.pending", "5.3c: pending/node-setup state machine is ported (num_actors, add_actor_to_create)")
 def actor_pool_pending():
     text = (ROOT / "include/curator/third_party/cosmos_xenna/ray_utils/actor_pool.h").read_text(encoding="utf-8")
@@ -246,6 +251,12 @@ def cluster_wide():
     return cluster_compare("wide")
 
 
+@gate("cluster.stages", "Ray pipeline JsonlReader -> AddId -> Filter matches the CLI stage chain byte for byte",
+      optional="cluster")
+def cluster_stages():
+    return cluster_compare("stages")
+
+
 def cluster_compare(kind):
     host = os.environ.get("CURATOR_CLUSTER")
     if not host:
@@ -259,6 +270,10 @@ def cluster_compare(kind):
     # so the two-stage chain really drops records and a wrong chain cannot match the reference.
     rows = [{"id": i, "text": "ab cd ef" if (kind == "wide" and i % 3 == 0)
              else f"see https://example.com/p{i} for item {i}, it's fine\nnext line {i}"} for i in range(120)]
+    if kind == "stages":
+        # The Filter reads an existing score column: wc counts words, mw is a number kept on every record.
+        rows = [{"id": i, "text": row["text"], "wc": (i % 7) + 1, "mw": round(1.0 + (i % 9) * 0.5, 2)}
+                for i, row in enumerate(rows)]
     (inp / "part-0.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     if kind == "modify":
         pipeline = {"stages": [{"name": "urls", "class": "Modify", "config": {"modifiers": [
@@ -267,6 +282,16 @@ def cluster_compare(kind):
         cli_cmd = [str(BUILD / "curator-cpp"), "modify", "--modifier", "url-remover",
                    "--modifier", "newline-normalizer", "--input", str(inp / "part-0.jsonl"),
                    "--output-field", "id", "--output-field", "text"]
+    elif kind == "stages":
+        # JsonlReader (projection), AddId (barrier ids over the whole input) and Filter (word-count on the
+        # score column). The CLI reference is the same three stages run in-process, one after another.
+        pipeline = {"stages": [
+            {"name": "reader", "class": "JsonlReader", "config": {"fields": ["id", "text", "wc", "mw"]}},
+            {"name": "addid", "class": "AddId", "config": {"id_field": "uid", "id_prefix": "run"}},
+            {"name": "filt", "class": "Filter", "config": {"filter_fn": {"filter": "word-count", "min": "2",
+                                                                         "max": "6"}, "filter_field": "wc"}}],
+            "output": {"fields": ["id", "text", "wc", "mw", "uid"]}}
+        cli_cmd = "stage-chain"
     else:
         # 15+15 fits the 32-CPU single-node cluster (30 usable); 20+20 would be rejected by the resource check.
         pipeline = {"stages": [
@@ -292,6 +317,24 @@ def cluster_compare(kind):
         cli_rows = [json.loads(l) for l in cli_out.splitlines() if l.strip()]
         return ("PASS", f"{len(ray_rows)} records identical to CLI") if cli_rows == ray_rows \
             else ("FAIL", "content differs from CLI")
+    if cli_cmd == "stage-chain":
+        stage_args = [
+            ("JsonlReader", {"fields": ["id", "text", "wc", "mw"]}),
+            ("AddId", {"id_field": "uid", "id_prefix": "run"}),
+            ("Filter", {"filter_fn": {"filter": "word-count", "min": "2", "max": "6"}, "filter_field": "wc"}),
+        ]
+        data = (inp / "part-0.jsonl").read_text(encoding="utf-8")
+        for class_name, config in stage_args:
+            step = subprocess.run([str(BUILD / "curator-cpp"), "stage", "--class", class_name,
+                                   "--config", json.dumps(config)],
+                                  input=data, capture_output=True, text=True, encoding="utf-8")
+            if step.returncode:
+                return "FAIL", f"CLI reference {class_name} failed: {step.stderr[-200:]}"
+            data = step.stdout
+        out_path = work / "ray" / "part-00000.jsonl"
+        if out_path.read_text(encoding="utf-8") != data:
+            return "FAIL", "content differs from the CLI stage chain"
+        return ("PASS", f"{len(ray_rows)} records identical to the CLI stage chain") if ray_rows else ("FAIL", "no records")
     if cli_cmd == "two-step":
         step1 = subprocess.run([str(BUILD / "curator-cpp"), "score-filter", "--filter", "word-count", "--min", "2",
                                 "--score-field", "wc", "--input", str(inp / "part-0.jsonl"),

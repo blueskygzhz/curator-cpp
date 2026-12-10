@@ -115,6 +115,11 @@ Score read_score(const DocumentBatch::Record& record, const std::string& key) {
         throw std::invalid_argument("filter column must contain finite scores: " + key);
     }
     const auto& json = field->second;
+    // A null score is a missing value: upstream's pandas column is float64 with NaN there, and the
+    // keep_document comparisons on NaN are false (so the row is dropped, or kept when inverted).
+    if (json == "null") {
+        return Score(std::numeric_limits<double>::quiet_NaN());
+    }
     return json.find_first_of(".eE") == std::string::npos ? parse_number<std::int64_t>(json, key)
                                                          : parse_number<double>(json, key);
 }

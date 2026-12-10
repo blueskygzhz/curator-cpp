@@ -10,6 +10,7 @@
 #include "curator/stages/text/filters/factory.h"
 #include "curator/stages/text/io/jsonl.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -200,6 +201,141 @@ DocumentBatch ScoreFilterStage::process_data(DocumentBatch batch) {
         batch = filter->process(std::move(batch));
     }
     return batch;
+}
+
+// ---- Filter -------------------------------------------------------------------------------
+
+namespace {
+
+// One "filter_fn" entry: a ScoreFilter filter entry. score_field, invert and lang belong to the Filter
+// stage itself (the score column is filter_field, inversion and language are top-level keys), so an
+// entry that sets them is rejected rather than silently ignored.
+DocumentFilterOptions filter_fn_options(const std::string& fragment) {
+    const stage_detail::StageConfig entry("Filter filter_fn", fragment);
+    for (const char* key : {"score_field", "invert", "lang"}) {
+        if (!entry.raw(key).empty()) {
+            throw std::invalid_argument(std::string("Filter filter_fn entries take no '") + key +
+                                        "' key: use filter_field, the top-level invert and lang");
+        }
+    }
+    return document_filter_options(fragment);
+}
+
+}  // namespace
+
+FilterStage::FilterStage(const std::string& config_json) : ProcessingStage("filter") {
+    const stage_detail::StageConfig config("Filter", config_json);
+    config.reject_unknown({"filter_fn", "filter_field", "invert", "verbose", "lang", "name", "cpus",
+                           "gpus", "gpu_memory_gb", "batch_size", "num_workers",
+                           "num_workers_per_node", "runtime_env"});
+    const std::map<std::string, std::string> kwargs = config.with_kwargs();
+    if (kwargs.count("name")) {
+        set_name(kwargs.at("name"));
+    }
+    runtime_env_ = stage_runtime_env(config);
+    resources_ = Resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
+                           config.number("gpus", 0.0));
+    if (config.has("batch_size")) {
+        has_batch_size_ = true;
+        batch_size_ = config.integer("batch_size", 1);
+        if (batch_size_ <= 0) {
+            throw std::invalid_argument("batch_size must be positive");
+        }
+    }
+    has_num_workers_ = config.has("num_workers");
+    num_workers_ = config.integer("num_workers", 0);
+    has_num_workers_per_node_ = config.has("num_workers_per_node");
+    num_workers_per_node_ = config.number("num_workers_per_node", 0.0);
+
+    // filter_fn: one filter entry, or a list of them (upstream: a DocumentFilter or list[DocumentFilter]).
+    const std::string fn_fragment = config.raw("filter_fn");
+    if (fn_fragment.empty()) {
+        throw std::invalid_argument("Filter config requires 'filter_fn'");
+    }
+    const bool multiple = detail::fragment_is_array(fn_fragment);
+    if (!multiple && !detail::fragment_is_object(fn_fragment)) {
+        throw std::invalid_argument("Filter config key 'filter_fn' must be an object or an array of objects");
+    }
+    const std::vector<std::string> entries =
+        multiple ? config.array("filter_fn") : std::vector<std::string>(1, fn_fragment);
+    if (entries.empty()) {
+        throw std::invalid_argument("Filter config key 'filter_fn' must not be empty");
+    }
+    const std::string lang = config.text("lang").empty() ? "en" : config.text("lang");
+    std::vector<ScoreFilter::Filter> filters;
+    filters.reserve(entries.size());
+    for (const std::string& entry : entries) {
+        filters.push_back(make_document_filter(filter_fn_options(entry), lang));
+    }
+    const std::size_t count = filters.size();
+
+    // filter_field: the column each filter reads. Normalized as upstream _validate_and_normalize_filters
+    // does: a single filter takes one field; a list of filters takes a list with one field per filter
+    // (a one-element list or a string is rejected for a list of filters, as upstream does).
+    const std::string field_fragment = config.raw("filter_field");
+    if (field_fragment.empty()) {
+        throw std::invalid_argument("Filter config requires 'filter_field'");
+    }
+    const bool field_is_list = detail::fragment_is_array(field_fragment);
+    if (!field_is_list && !detail::fragment_is_string(field_fragment)) {
+        throw std::invalid_argument("Filter config key 'filter_field' must be a string or an array of strings");
+    }
+    const std::vector<std::string> fields =
+        field_is_list ? config.string_array("filter_field")
+                      : std::vector<std::string>(1, config.text("filter_field"));
+    if (multiple) {
+        if (!field_is_list || fields.size() == 1) {
+            throw std::invalid_argument("filter_field must be a list of strings if multiple filters are used");
+        }
+        if (fields.size() != count) {
+            throw std::invalid_argument("Number of filter_field fields must match number of functions");
+        }
+    } else {
+        if (fields.empty()) {
+            throw std::invalid_argument("filter_field must not be empty");
+        }
+        if (fields.size() > 1) {
+            throw std::invalid_argument("More filter_field fields than functions provided");
+        }
+    }
+
+    // invert: one flag for every filter, or a list of them; a single flag applies to all filters.
+    std::vector<bool> invert;
+    if (detail::fragment_is_array(config.raw("invert"))) {
+        invert = config.boolean_array("invert");
+        if (invert.empty()) {
+            throw std::invalid_argument("invert must not be empty");
+        }
+        if (!multiple && invert.size() > 1) {
+            throw std::invalid_argument("More invert fields than functions provided");
+        }
+        if (multiple && invert.size() != 1 && invert.size() != count) {
+            throw std::invalid_argument("Number of invert fields must match number of functions");
+        }
+    } else {
+        invert.push_back(config.boolean("invert", false));
+    }
+    // verbose only controls upstream logging; it is validated and has no effect on the output.
+    config.boolean("verbose", false);
+
+    filter_fields_ = fields;
+    filter_.reset(new stages::Filter(filters, fields, invert));
+    if (kwargs.count("name") == 0) {
+        set_name(filter_->name());
+    }
+}
+
+DocumentBatch FilterStage::process_data(DocumentBatch batch) {
+    // A missing filter column is a KeyError upstream, and str(KeyError(field)) is the quoted field name.
+    // stages::Filter reports the same condition with its own message, so the stage checks first.
+    if (!batch.records.empty() && !batch.columns.empty()) {
+        for (const std::string& field : filter_fields_) {
+            if (std::find(batch.columns.begin(), batch.columns.end(), field) == batch.columns.end()) {
+                throw std::invalid_argument("'" + field + "'");
+            }
+        }
+    }
+    return filter_->process(std::move(batch));
 }
 
 // ---- TextLengthFilter ---------------------------------------------------------------------

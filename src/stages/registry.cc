@@ -37,6 +37,15 @@ void ensure_builtins_registered() {
         register_stage("Modify", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
             return std::make_shared<ModifyStage>(config);
         });
+        register_stage("AddId", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<AddIdStage>(config);
+        });
+        register_stage("JsonlReader", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<JsonlReaderStage>(config);
+        });
+        register_stage("Filter", [](const std::string& config) -> std::shared_ptr<ProcessingStage> {
+            return std::make_shared<FilterStage>(config);
+        });
         return true;
     }();
     (void)registered;

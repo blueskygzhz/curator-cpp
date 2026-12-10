@@ -1,4 +1,5 @@
 #include "curator/stages/deduplication/exact_dedup.h"
+#include "curator/stages/registry.h"
 #include "curator/backends/local.h"
 #include "curator/backends/utils.h"
 #include "curator/stages/text/filters/factory.h"
@@ -49,6 +50,7 @@ void usage(std::ostream& out) {
         << "                         --strip | --no-strip)\n"
         << "       curator-cpp normalize-newlines [--text-field NAME] [--input PATH]...\n"
         << "       curator-cpp backends [--merge BASE.json] [--override OVERRIDE.json]\n"
+        << "       curator-cpp stage --class NAME [--config JSON]\n"
         << "       curator-cpp exact-dedup (--id-field NAME | --id-registry PATH)\n"
         << "       [--normalize-text] [--text-field NAME] [--input PATH]...\n"
         << "       curator-cpp remove-duplicates --ids-to-remove PATH [--id-field NAME]\n"
@@ -283,6 +285,50 @@ int normalize_newlines_main(int argc, char** argv) {
     } catch (const std::exception& error) {
         std::cerr << "curator-cpp: " << error.what() << '\n';
         return 1;
+    }
+    return 0;
+}
+
+// curator-cpp stage --class NAME [--config JSON]: runs one registry stage (the class and JSON config a
+// pipeline names, rebuilt with build_stage exactly as a Ray worker rebuilds it) in-process, over the whole
+// of stdin as one batch. It is the single-process reference the Ray pipelines are compared against.
+int stage_main(int argc, char** argv) {
+    std::string class_name, config = "{}";
+    try {
+        for (int i = 2; i < argc; ++i) {
+            const std::string option = argv[i];
+            if (option == "--help") {
+                usage(std::cout);
+                return 0;
+            }
+            if (option != "--class" && option != "--config") {
+                throw std::invalid_argument("unknown option: " + option);
+            }
+            if (++i == argc || argv[i][0] == '\0') {
+                throw std::invalid_argument("missing value for " + option);
+            }
+            if (option == "--class") {
+                class_name = argv[i];
+            } else {
+                config = argv[i];
+            }
+        }
+        if (class_name.empty()) {
+            throw std::invalid_argument("stage requires --class NAME");
+        }
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "curator-cpp: " << error.what() << '\n';
+        return 2;
+    }
+    try {
+        const std::shared_ptr<curator::ProcessingStage> stage = curator::build_stage(class_name, config);
+        curator::write_jsonl(stage->process_data(curator::read_jsonl_allow_empty(std::cin)), std::cout);
+        if (!std::cout.flush()) {
+            throw std::runtime_error("failed to flush JSONL output");
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "curator-cpp: " << error.what() << '\n';
+        return 2;
     }
     return 0;
 }
@@ -665,6 +711,9 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "backends") {
         return backends_main(argc, argv);
+    }
+    if (argc > 1 && std::string(argv[1]) == "stage") {
+        return stage_main(argc, argv);
     }
     std::string text_field = "text";
     std::size_t minimum = 0;

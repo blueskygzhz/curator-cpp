@@ -78,6 +78,46 @@ private:
     DocumentJoiner joiner_;
 };
 
+// modules/add_id.py AddId. Config:
+//   {"id_field": "uid", "id_prefix": "run" | null, "overwrite": false}
+// Barrier stage: the executor hands it the whole input in one call, and the ids are numbered over
+// that input (row 0 is the first record of the input). Upstream numbers each task's rows from 0
+// under the task's own id; the Ray path has no per-batch task id, so the one batch a barrier
+// receives carries the root task id "0" (see the .cc for the full reasoning). Ids are
+// "<id_prefix>_0_<row>" with a prefix, "0_<row>" without one; an empty id_prefix counts as no prefix,
+// like upstream's truthiness test.
+class AddIdStage : public ModuleStage {
+public:
+    explicit AddIdStage(const std::string& config_json);
+
+    std::string class_name() const override { return "AddId"; }
+    bool is_barrier() const override { return true; }
+    DocumentBatch process_data(DocumentBatch batch) override;
+
+private:
+    AddId add_id_;
+};
+
+// stages/text/io/reader/jsonl.py JsonlReaderStage, the part of JsonlReader that runs per batch. Config:
+//   {"fields": ["id", "text"] | null}
+// The driver has already read the input files (one partition per file group, see
+// ray_driver_main.cc), so the stage receives the records and keeps the requested columns in request
+// order, like pandas_select_columns / pyarrow select. It does not open files and does not take
+// read_kwargs or the ID-generator options. Barrier stage: the whole input is one batch, so the check
+// "none of the requested columns exists" is made once over the input (upstream makes it per file).
+class JsonlReaderStage : public ModuleStage {
+public:
+    explicit JsonlReaderStage(const std::string& config_json);
+
+    std::string class_name() const override { return "JsonlReader"; }
+    bool is_barrier() const override { return true; }
+    DocumentBatch process_data(DocumentBatch batch) override;
+
+private:
+    bool has_fields_ = false;
+    std::vector<std::string> fields_;
+};
+
 // The Modify stage (CLI `modify`): applies a chain of modifiers in order. Config:
 //   {"modifiers": [{"name": "line-remover", "pattern": ["..."]}, {"name": "slicer",
 //    "left_index": 0, "right_text": "...", "include_left": true, "include_right": false,
