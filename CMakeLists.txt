@@ -63,6 +63,7 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_autoscaler.cc
+    src/third_party/cosmos_xenna/ray_utils/actor_pool.cc
     src/third_party/cosmos_xenna/ray_utils/stage_worker.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
     src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc
@@ -179,6 +180,10 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-autoscaler-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_autoscaler COMMAND curator-cosmos-xenna-autoscaler-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_autoscaler_fixture.txt")
+    add_executable(curator-cosmos-xenna-actor-pool-tests tests/cosmos_xenna_actor_pool_test.cc)
+    target_link_libraries(curator-cosmos-xenna-actor-pool-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_actor_pool COMMAND curator-cosmos-xenna-actor-pool-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_actor_pool_fixture.txt")
     add_executable(curator-cosmos-xenna-stage-worker-tests tests/cosmos_xenna_stage_worker_test.cc)
     target_link_libraries(curator-cosmos-xenna-stage-worker-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_stage_worker COMMAND curator-cosmos-xenna-stage-worker-tests)
