@@ -63,6 +63,7 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/pipelines/private/specs.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_queue.cc
     src/third_party/cosmos_xenna/pipelines/private/streaming_autoscaler.cc
+    src/third_party/cosmos_xenna/ray_utils/stage_worker.cc
     src/third_party/cosmos_xenna/scheduling/allocator.cc
     src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc
     src/third_party/cosmos_xenna/scheduling/data_structures.cc
@@ -88,6 +89,9 @@ endif()
 target_include_directories(curator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(curator PUBLIC cxx_std_11)
+# ray_utils/stage_worker.cc starts std::threads, so the library needs the thread library (pthread).
+find_package(Threads REQUIRED)
+target_link_libraries(curator PUBLIC Threads::Threads)
 
 add_executable(curator-cpp src/main.cc)
 target_link_libraries(curator-cpp PRIVATE curator::curator)
@@ -175,6 +179,9 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-autoscaler-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_autoscaler COMMAND curator-cosmos-xenna-autoscaler-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_autoscaler_fixture.txt")
+    add_executable(curator-cosmos-xenna-stage-worker-tests tests/cosmos_xenna_stage_worker_test.cc)
+    target_link_libraries(curator-cosmos-xenna-stage-worker-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_stage_worker COMMAND curator-cosmos-xenna-stage-worker-tests)
     find_program(CURATOR_PYTHON python3)
     if(CURATOR_PYTHON)
         add_test(NAME curator.score_filter_parity COMMAND "${CURATOR_PYTHON}"
