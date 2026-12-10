@@ -116,7 +116,8 @@ std::size_t RayActorRuntime::stage_of_worker(const std::string& worker_id) const
 }
 
 ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std::string& worker_id,
-                                                    long long generation) {
+                                                    long long generation,
+                                                    const std::map<std::string, std::string>& env_vars) {
     const RayStageActorSpec& spec = stages_[stage];
     auto creator = ray::Actor(StageActor::FactoryCreate);
     creator.SetName(actor_name_for(worker_id, generation)).SetMaxRestarts(0);
@@ -128,21 +129,66 @@ ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std
     if (spec.gpus > 0) {
         creator.SetResource("GPU", spec.gpus);
     }
-    if (spec.has_runtime_env) {
-        creator.SetRuntimeEnv(spec.runtime_env);
+    if (spec.has_runtime_env || !env_vars.empty()) {
+        ray::RuntimeEnv runtime_env;
+        if (spec.has_runtime_env) {
+            runtime_env = spec.runtime_env;
+        }
+        if (!env_vars.empty()) {
+            // upstream actor_pool.py 705-707: env_vars.update(runtime_env.extra_env_vars), so the stage's variables
+            // win over the pool's (CUDA_VISIBLE_DEVICES).
+            std::map<std::string, std::string> merged = env_vars;
+            if (runtime_env.Contains("env_vars")) {
+                const std::map<std::string, std::string> stage_vars =
+                    runtime_env.Get<std::map<std::string, std::string>>("env_vars");
+                for (const auto& var : stage_vars) {
+                    merged[var.first] = var.second;
+                }
+            }
+            runtime_env.Set("env_vars", merged);
+        }
+        creator.SetRuntimeEnv(runtime_env);
     }
     return creator.Remote(spec.class_name, spec.config_json, spec.retry_config_json);
 }
 
-ActorHandle RayActorRuntime::create_actor(const std::string& worker_id, const std::string& /*node*/) {
+ActorHandle RayActorRuntime::create_actor(const std::string& worker_id, const std::string& node) {
+    return create_actor_with_env(worker_id, node, std::map<std::string, std::string>());
+}
+
+ActorHandle RayActorRuntime::create_actor_with_env(const std::string& worker_id, const std::string& node,
+                                                   const std::map<std::string, std::string>& env_vars) {
     if (actors_.count(worker_id) != 0) {
         throw std::logic_error("actor " + worker_id + " already exists");
     }
     const std::size_t stage = stage_of_worker(worker_id);
+    const RayStageActorSpec& spec = stages_[stage];
+    if (!node.empty()) {
+        if (spec.gpus > 0) {
+            // upstream actor_pool.py 716-727 pins the actor to its allocation node. The Ray C++ API cannot, and this
+            // actor's CUDA_VISIBLE_DEVICES names GPUs of that node, so it must not start on another one.
+            const auto visible = env_vars.find("CUDA_VISIBLE_DEVICES");
+            std::ostringstream message;
+            message << spec.pool_name << ": actor " << worker_id << " needs " << spec.gpus << " GPU(s) on node " << node
+                    << " (CUDA_VISIBLE_DEVICES=" << (visible == env_vars.end() ? "<unset>" : visible->second)
+                    << "), but the Ray C++ API has no node affinity (ray::ActorCreator has SetResource, "
+                       "SetPlacementGroup and SetRuntimeEnv only), so the actor cannot be placed on its allocation "
+                       "node; GPU stages do not run on the loop path (use --executor pools)";
+            throw std::runtime_error(message.str());
+        }
+        // A CPU actor's node is the scheduler's node name, which is not a Ray node; Ray places the actor.
+        if (!node_note_printed_) {
+            node_note_printed_ = true;
+            std::cerr << "curator-ray-api: node placement is not enforced for CPU actors: the Ray C++ API has no node "
+                         "affinity, so Ray places each actor (scheduler node names such as '"
+                      << node << "' are not Ray nodes)\n";
+        }
+    }
     Actor actor;
     actor.stage = stage;
     actor.generation = 0;
-    actor.handle = spawn(stage, worker_id, 0);
+    actor.env_vars = env_vars;
+    actor.handle = spawn(stage, worker_id, 0, env_vars);
     actors_[worker_id] = actor;
     const ActorHandle handle = new_handle();
     actor_workers_[handle] = worker_id;
@@ -154,7 +200,7 @@ void RayActorRuntime::replace_actor(const std::string& worker_id) {
     Actor& actor = actors_.at(worker_id);
     actor.handle.Kill();
     actor.generation += 1;
-    actor.handle = spawn(actor.stage, worker_id, actor.generation);
+    actor.handle = spawn(actor.stage, worker_id, actor.generation, actor.env_vars);
     counters_[actor.stage].actor_restarts += 1;
 }
 

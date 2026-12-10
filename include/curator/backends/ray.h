@@ -30,8 +30,9 @@ namespace curator {
 // --executor pools is given.
 //   kStreamingLoop (default, --executor loop): the ported cosmos-xenna run_pipeline schedules the pools, and its
 //     autoscaler sizes them. execution_mode selects the loop: STREAMING runs the streaming loop (streaming_loop.h, with
-//     the autoscaler), BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus and rejects
-//     GPU stages (not placed by the loop yet).
+//     the autoscaler), BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus (and
+//     cluster_gpus when a stage needs GPUs). GPU stages are allocated GPUs, but their actors cannot be placed on the
+//     allocation node with the Ray C++ API, so the loop fails when it starts one (ray_actor_runtime.h).
 //   kStageActorPools (--executor pools): the older path, one actor pool per stage, fed by the driver in STREAMING or
 //     BATCH order. It is used only when selected explicitly.
 enum class RayExecutionPath { kStreamingLoop, kStageActorPools };

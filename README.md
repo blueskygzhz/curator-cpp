@@ -139,7 +139,7 @@ ray start --head --port 6379
 - 读取失败（连接不上、鉴权被拒、非 200、无存活节点、响应无法解析）一律报错并以退出码 2 结束，不会静默退回其他值。显式 `--cluster-cpus N` 优先，此时不访问 dashboard。
 - 检测不改变 `--num-nodes`（默认 1）。该值既用于 `num_workers_per_node` 的展开，也用于调度器的节点切分（CPU 总数除以节点数），多节点集群应按实际节点数显式给出。
 
-**GPU 限制**：loop 尚未放置 GPU 阶段。流水线中任一阶段 `gpus > 0` 时，默认执行器在连接 Ray 之前以退出码 2 拒绝，消息为 `<阶段> requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools 显式选择旧路径`，不会静默回退。需要 GPU 阶段时显式使用 `--executor pools`（并给出 `--cluster-gpus`）。
+**GPU 限制**：loop 为 GPU 阶段分配 GPU（与上游一致：每个 actor 的 `CUDA_VISIBLE_DEVICES` 取自其分配的 GPU 索引），`--cluster-gpus` 未给出时从 dashboard 读取 GPU 总数（仅当某阶段需要 GPU）。但 C++ Ray API 没有节点亲和性（上游 `NodeAffinitySchedulingStrategy(soft=False)`），GPU actor 无法钉在其分配节点上，因此 loop 在启动该 actor 时以非零退出码报错，并写明原因；不会静默在别的节点上启动。需要 GPU 阶段时使用 `--executor pools`（并给出 `--cluster-gpus`）。CPU actor 的节点同样不被强制（调度器的节点名不是 Ray 节点），首次创建时在 stderr 打印一行说明。
 
 **actor 死亡（`--actor-death`，默认 `fail`，与上游一致）**：loop 中某个阶段的 actor 在调用中途死亡（被 kill、OOM 等）时：
 

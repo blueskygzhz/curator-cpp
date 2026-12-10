@@ -258,9 +258,9 @@ HttpReply http_get(const DashboardUrl& url, const std::string& path, const std::
     return reply;
 }
 
-// Sums raylet.resourcesTotal.CPU over the ALIVE nodes of a /nodes?view=summary reply. Uses the project's JSON
+// Sums raylet.resourcesTotal.<resource> over the ALIVE nodes of a /nodes?view=summary reply. Uses the project's JSON
 // decoder: each level is a raw-fragment map, so the nested values are decoded one object at a time.
-double alive_cpus_in_summary(const std::string& body, std::size_t* live_nodes) {
+double alive_resource_in_summary(const std::string& body, const char* resource, std::size_t* live_nodes) {
     const DocumentBatch::Record top = decode_json_object(body);
     const auto result = top.find("result");
     if (result != top.end() && result->second == "false") {
@@ -296,17 +296,30 @@ double alive_cpus_in_summary(const std::string& body, std::size_t* live_nodes) {
             continue;
         }
         const DocumentBatch::Record totals = decode_json_object(resources->second);
-        const auto cpu = totals.find("CPU");
-        if (cpu == totals.end()) {
+        const auto amount = totals.find(resource);
+        if (amount == totals.end()) {
             continue;
         }
-        if (cpu->second.empty() || (cpu->second[0] != '-' && (cpu->second[0] < '0' || cpu->second[0] > '9'))) {
-            throw std::runtime_error("raylet.resourcesTotal.CPU is not a number: " + cpu->second);
+        if (amount->second.empty() ||
+            (amount->second[0] != '-' && (amount->second[0] < '0' || amount->second[0] > '9'))) {
+            throw std::runtime_error(std::string("raylet.resourcesTotal.") + resource + " is not a number: " +
+                                     amount->second);
         }
-        total += std::strtod(cpu->second.c_str(), nullptr);
+        total += std::strtod(amount->second.c_str(), nullptr);
     }
     *live_nodes = live;
     return total;
+}
+
+// The CPUs of the ALIVE nodes (raylet.resourcesTotal.CPU), and the live node count.
+double alive_cpus_in_summary(const std::string& body, std::size_t* live_nodes) {
+    return alive_resource_in_summary(body, "CPU", live_nodes);
+}
+
+// The GPUs of the ALIVE nodes (raylet.resourcesTotal.GPU). A node without the key has no GPU: 0 when none does.
+double alive_gpus_in_summary(const std::string& body) {
+    std::size_t live_nodes = 0;
+    return alive_resource_in_summary(body, "GPU", &live_nodes);
 }
 
 }  // namespace
@@ -348,6 +361,7 @@ ClusterCpus query_cluster_cpus(const std::string& dashboard_url) {
     result.dashboard = url.base;
     try {
         result.cpus = alive_cpus_in_summary(reply.body, &result.live_nodes);
+        result.gpus = alive_gpus_in_summary(reply.body);
     } catch (const std::exception& error) {
         throw std::runtime_error("cannot read the node summary from " + url.base + ": " + error.what());
     }

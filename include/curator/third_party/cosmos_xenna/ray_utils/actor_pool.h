@@ -43,7 +43,8 @@
 //     _get_rendevous_params_for_node) and the cluster port registry. The pool is the non-SPMD path.
 //   * resources.WorkerResources.from_internal. The allocator calls (add_worker / remove_worker) are not made
 //     here: they are reported to a WorkerGroupObserver (set_worker_group_observer) at the same points. The
-//     worker group's allocation nodes are the only placement data the pool reads.
+//     worker group's allocation nodes and GPU indices (WorkerGroupSpec::allocation_gpu_indices, which LoopPool
+//     reads through the allocator) are the only placement data the pool reads.
 //   * stop(), make_stats / calc_median_rate_estimate / to_stats, get_actor_ids, the rate estimator, the
 //     metrics counters and logging. The _task_result_metadatas ring keeps the loopback of
 //     _MAX_QUEUED_TASK_METADATAS (10000).
@@ -83,6 +84,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -119,6 +121,9 @@ struct PoolParams {
     // is_significant_job_failure says the failure rate is significant.
     bool has_max_setup_failure_percentage = false;
     double max_setup_failure_percentage = 0.0;
+    // stage.Params.modify_cuda_visible_devices_env_var (stage.py line 82; specs.py 550-555). When true, each
+    // actor gets CUDA_VISIBLE_DEVICES from its allocation (actor_pool.py 673 and 700-703).
+    bool modify_cuda_visible_devices_env_var = true;
 };
 
 // _SlotData (lines 51-58): the task in a slot, when it was scheduled, and its process_data reference.
@@ -152,6 +157,9 @@ struct ActorSpec {
     std::string node;
     // rank == 0 or rank is None (line 1283). A non-SPMD actor is primary.
     bool is_primary = true;
+    // GpuResources.index of each GPU in the actor's allocation (the allocation's gpus, as the pool reads them for
+    // CUDA_VISIBLE_DEVICES, actor_pool.py 700-703). Set by the pool from WorkerGroupSpec::allocation_gpu_indices.
+    std::vector<std::size_t> gpu_indices;
 };
 
 // _WorkerGroupState (lines 292-294).
@@ -164,6 +172,9 @@ struct WorkerGroupSpec {
     // resources.WorkerGroup.allocations[i].node, in allocation order.
     std::vector<std::string> allocation_nodes;
     std::vector<ActorSpec> actors;
+    // resources.WorkerGroup.allocations[i] GPUs: the GpuResources.index of each GPU, per allocation and parallel to
+    // allocation_nodes. Empty when the caller does not place GPUs (a CPU-only group).
+    std::vector<std::vector<std::size_t>> allocation_gpu_indices;
 };
 
 // _WorkerGroup (lines 297-317), scheduling view.
@@ -217,6 +228,16 @@ public:
     // StageWorker.options(...).remote(stage_interface, params, name, metadata) (lines 716-727): starts the
     // actor named worker_id on node and returns its handle.
     virtual ActorHandle create_actor(const std::string& worker_id, const std::string& node) = 0;
+
+    // The same creation with the actor's environment variables (actor_pool.py 696-707): CUDA_VISIBLE_DEVICES from
+    // the allocation's GPU indices when the stage modifies it, and the stage's runtime_env env_vars, which take
+    // precedence. The pool calls this one. A runtime that cannot set environment variables (the test doubles)
+    // keeps this default and creates the actor through create_actor.
+    virtual ActorHandle create_actor_with_env(const std::string& worker_id, const std::string& node,
+                                              const std::map<std::string, std::string>& env_vars) {
+        (void)env_vars;
+        return create_actor(worker_id, node);
+    }
 
     // actor.setup_on_node.remote() (line 819): the reference of the node setup call.
     virtual ObjectHandle setup_on_node(ActorHandle actor) = 0;

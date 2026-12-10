@@ -425,10 +425,17 @@ void ActorPool::add_worker_group(const WorkerGroupSpec& spec) {
     }
     WorkerGroupSpec created = spec;
     const std::string node = created.allocation_nodes.front();
+    if (!created.allocation_gpu_indices.empty() &&
+        created.allocation_gpu_indices.size() != created.allocation_nodes.size()) {
+        throw std::logic_error("allocation_gpu_indices must have one entry per allocation node");
+    }
+    const std::vector<std::size_t> gpu_indices =
+        created.allocation_gpu_indices.empty() ? std::vector<std::size_t>() : created.allocation_gpu_indices.front();
     for (ActorSpec& actor : created.actors) {
         // _create_actor_for_worker_group(worker_group, worker.allocations[0], None, None) (line 804). The
-        // actor is placed on the allocation's node (line 731).
+        // actor is placed on the allocation's node (line 731) and gets the allocation's GPUs (line 700).
         actor.node = node;
+        actor.gpu_indices = gpu_indices;
         create_actor_for_worker_group(created.id, &actor);
     }
     // self._worker_groups[worker_group.worker_group.id] = worker_group (line 805)
@@ -441,7 +448,23 @@ void ActorPool::create_actor_for_worker_group(const std::string& worker_group_id
     if (actor->worker_id.empty()) {
         actor->worker_id = make_actor_id();
     }
-    const ActorHandle handle = runtime_.create_actor(actor->worker_id, actor->node);
+    // _create_actor_for_worker_group lines 672-707, non-SPMD (should_set_cuda_visible_devices = modify and not spmd,
+    // line 673). CUDA_VISIBLE_DEVICES is the allocation's GPU indices, sorted and deduplicated, comma-separated
+    // (lines 700-703); an actor with no GPU gets "". The stage's runtime_env env_vars override these (line 705),
+    // which RayActorRuntime applies when it builds the actor's runtime env.
+    std::map<std::string, std::string> env_vars;
+    if (params_.modify_cuda_visible_devices_env_var) {
+        const std::set<std::size_t> indices(actor->gpu_indices.begin(), actor->gpu_indices.end());
+        std::string visible;
+        for (const std::size_t index : indices) {
+            if (!visible.empty()) {
+                visible += ",";
+            }
+            visible += std::to_string(index);
+        }
+        env_vars["CUDA_VISIBLE_DEVICES"] = visible;
+    }
+    const ActorHandle handle = runtime_.create_actor_with_env(actor->worker_id, actor->node, env_vars);
     PendingActor pending;
     pending.spec = *actor;
     pending.worker_group_id = worker_group_id;

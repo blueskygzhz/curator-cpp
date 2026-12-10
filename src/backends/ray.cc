@@ -21,6 +21,8 @@
 #include "ray_api/stage_actor.h"  // StageActor: shared driver/worker declaration
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <chrono>
 #include <deque>
@@ -945,10 +947,9 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
                   << "\n";
     }
     for (const StagePlan& plan : plans) {
-        if (plan.resources.gpus > 0) {
-            throw std::invalid_argument(plan.name + " requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools "
-                                                    "显式选择旧路径");
-        }
+        // GPU stages are allocated GPUs like any stage (the allocator and the pool's CUDA_VISIBLE_DEVICES). Placing
+        // their actors needs node affinity, which the Ray C++ API lacks: RayActorRuntime refuses them (see
+        // ray_actor_runtime.h), so the run fails there with that reason.
         if (serving && plan.barrier) {
             throw std::invalid_argument(plan.name + " is a barrier stage: a serving run has no whole input to merge");
         }
@@ -1008,18 +1009,19 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         stage.spec.has_max_setup_failure_percentage = plan.has_max_setup_failure_percentage;
         stage.spec.max_setup_failure_percentage = stage_max_setup_failure_percentage(plan, pipeline_);
         stage.stage_batch_size = static_cast<std::size_t>(batch_size);
-        stage.required_resources = scheduling::Resources(static_cast<float>(cpus), 0.0f, false);
+        stage.required_resources =
+            scheduling::Resources(static_cast<float>(cpus), static_cast<float>(plan.resources.gpus), false);
         pipeline_spec.stages.push_back(stage);
 
         RayStageActorSpec actor;
-        actor.pool_name = private_::make_actor_pool_stage_params(config, stage.spec, static_cast<long long>(s), 0.0,
-                                                                 batch_size)
+        actor.pool_name = private_::make_actor_pool_stage_params(config, stage.spec, static_cast<long long>(s),
+                                                                 plan.resources.gpus, batch_size)
                               .name;
         actor.class_name = plan.class_name;
         actor.config_json = plan.config_json;
         actor.retry_config_json = retry_config_for(plan, pipeline_);
         actor.cpus = cpus;
-        actor.gpus = 0.0;
+        actor.gpus = plan.resources.gpus;
         actor.has_runtime_env = actor_runtime_env(env_, plan.runtime_env_json, &actor.runtime_env);
         actor.max_concurrency = slots;
         // A serving input is one call per stage: the input is not cut into batch_size chunks, so its result is one
@@ -1030,17 +1032,32 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         actor_specs.push_back(actor);
     }
 
-    // The cluster as the scheduler sees it: the declared CPUs split over node_count nodes, each node's share cut
-    // to an integer after cpu_allocation_percentage (upstream make_cluster_resources_for_ray_cluster).
+    // The cluster as the scheduler sees it: the declared CPUs and GPUs split over node_count nodes, each node's CPU
+    // share cut to an integer after cpu_allocation_percentage (upstream make_cluster_resources_for_ray_cluster). Every
+    // node gets the same number of GPUs, indexed 0..n-1. The GPUs are virtual: they are only ever used for allocation
+    // accounting, since GPU actors are refused where they would be placed (RayActorRuntime).
     std::map<std::string, scheduling::NodeResources> node_map;
     const double per_node_cpus = options_.cluster_cpus / static_cast<double>(options_.node_count);
     const double node_cpus =
         static_cast<double>(static_cast<long long>(per_node_cpus * pipeline_.cpu_allocation_percentage));
+    const double per_node_gpus = options_.cluster_gpus / static_cast<double>(options_.node_count);
+    if (per_node_gpus != std::floor(per_node_gpus)) {
+        throw std::invalid_argument("--cluster-gpus " + py_float_repr(options_.cluster_gpus) +
+                                    " does not split evenly over " + std::to_string(options_.node_count) +
+                                    " node(s)");
+    }
+    if (per_node_gpus > 256) {
+        throw std::invalid_argument("more than 256 GPUs per node (GPU indices are one byte): raise --num-nodes");
+    }
     for (long long n = 0; n < options_.node_count; ++n) {
         const std::string name = "node-" + std::to_string(n);
+        std::vector<scheduling::GpuResources> gpus;
+        for (long long g = 0; g < static_cast<long long>(per_node_gpus); ++g) {
+            gpus.push_back(scheduling::GpuResources(static_cast<std::uint8_t>(g), scheduling::Uuid::new_v4(),
+                                                    scheduling::FixedUtil::zero()));
+        }
         node_map.emplace(name, scheduling::NodeResources(scheduling::FixedUtil::from_num(0.0),
-                                                         scheduling::FixedUtil::from_num(node_cpus),
-                                                         std::vector<scheduling::GpuResources>(), name));
+                                                         scheduling::FixedUtil::from_num(node_cpus), gpus, name));
     }
     const scheduling::ClusterResources cluster(std::move(node_map));
     scheduling::WorkerAllocator allocator(cluster);

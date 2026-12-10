@@ -4,8 +4,10 @@
 // RayActorRuntime: the cosmos_xenna ActorRuntime (third_party/cosmos_xenna/ray_utils/actor_pool.h) on the
 // Ray C++ API. The streaming loop (pipelines/private/streaming_loop.h) drives the actor pools through this
 // interface; this class makes the Ray calls the pools ask for:
-//   create_actor        -> ray::Actor(StageActor::FactoryCreate)...Remote(class, config, retry), one actor per
-//                          pool worker id, named after the id.
+//   create_actor(_with_env) -> ray::Actor(StageActor::FactoryCreate)...Remote(class, config, retry), one actor per
+//                          pool worker id, named after the id. The actor's runtime env carries the pool's env_vars
+//                          (CUDA_VISIBLE_DEVICES, actor_pool.py 700-703) with the stage's runtime_env env_vars on top.
+//                          Placement and GPUs: see "Placement and GPUs" below.
 //   setup_on_node/setup -> StageActor::Init (the same one-time hooks the actor-pool path runs on first use;
 //                          Init is idempotent, so the second call returns at once).
 //   get_setup           -> ray::Get of the Init call; a non-empty result is a setup failure.
@@ -31,9 +33,22 @@
 // indices) that orders it in the run: input partition i has key {i}; output chunk j of sample k has key k + {j}.
 // Sorting the last stage's outputs by key gives the input order whatever order the actors finish in.
 //
+// Placement and GPUs, against upstream actor_pool.py 659-740:
+//   * Node affinity (upstream 716-727: NodeAffinitySchedulingStrategy(node_id, soft=False)). The Ray C++ API has no
+//     node affinity: ray::ActorCreator offers SetResource, SetPlacementGroup and SetRuntimeEnv only (ray/api/
+//     actor_creator.h). So a CPU actor's node is not enforced: Ray places it, and a one-time note says so on stderr.
+//     A GPU actor whose stage needs GPUs is refused with an error when its node is given (create_actor_with_env),
+//     because its CUDA_VISIBLE_DEVICES names GPUs of its allocation node, which Ray could place it away from.
+//   * CUDA_VISIBLE_DEVICES (upstream 673 and 700-703): the pool computes it from the allocation's GPU indices and
+//     RayActorRuntime puts it in the actor's runtime env. Only CPU actors reach Ray with it (""): a GPU actor is
+//     refused above, so the GPU indices never name GPUs of a node the actor was not placed on. The Ray driver sets
+//     RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 for the job (ray.cc init), which upstream requires (stage_worker.py
+//     380-430 raises without it). The Python "no GPUs visible" check of stage_worker.py has no counterpart here: the
+//     C++ StageActor does not run it.
+//   * num_cpus (upstream 716-727 passes num_cpus=0): not aligned. The actor here requests its stage's CPUs as a Ray
+//     resource (SetResource("CPU")), as the scheduler's accounting has always done in this port.
 // Not supported by the Ray C++ API, so not done here: ray.cancel (work stealing is off by default, so the pools
-// never ask for it), node placement (the actor is placed by Ray; the node argument is not used), and GPUs (the
-// driver rejects GPU stages before the loop starts).
+// never ask for it).
 
 #include <ray/api.h>
 
@@ -104,6 +119,10 @@ public:
 
     // cosmos_xenna::ray_utils::ActorRuntime.
     cosmos_xenna::ray_utils::ActorHandle create_actor(const std::string& worker_id, const std::string& node) override;
+    // Refuses a GPU actor when a node is given (see the header comment); see the .cc for the CPU case.
+    cosmos_xenna::ray_utils::ActorHandle create_actor_with_env(
+        const std::string& worker_id, const std::string& node,
+        const std::map<std::string, std::string>& env_vars) override;
     cosmos_xenna::ray_utils::ObjectHandle setup_on_node(cosmos_xenna::ray_utils::ActorHandle actor) override;
     cosmos_xenna::ray_utils::ObjectHandle setup(cosmos_xenna::ray_utils::ActorHandle actor) override;
     void get_setup(cosmos_xenna::ray_utils::ObjectHandle setup_ref) override;
@@ -155,6 +174,8 @@ private:
         std::size_t stage = 0;
         long long generation = 0;
         ray::ActorHandle<StageActor> handle;
+        // The pool's env_vars for the actor, kept so a replacement starts with the same environment.
+        std::map<std::string, std::string> env_vars;
     };
 
     static constexpr int kMaxCallRetries = 2;
@@ -166,7 +187,8 @@ private:
     double now() const;
     ObjectHandle new_handle();
     std::size_t stage_of_worker(const std::string& worker_id) const;
-    ray::ActorHandle<StageActor> spawn(std::size_t stage, const std::string& worker_id, long long generation);
+    ray::ActorHandle<StageActor> spawn(std::size_t stage, const std::string& worker_id, long long generation,
+                                       const std::map<std::string, std::string>& env_vars);
     void replace_actor(const std::string& worker_id);
     ObjectHandle submit_chunk(Task* task, const std::string& worker_id, std::size_t stage, std::string input,
                               std::vector<std::size_t> key);
@@ -187,6 +209,8 @@ private:
     std::map<ObjectHandle, Task> tasks_;
     std::map<std::string, Actor> actors_;
     std::map<ObjectHandle, std::string> actor_workers_;
+    // The one-time stderr note that CPU actors are placed by Ray, not on their node (see create_actor_with_env).
+    bool node_note_printed_ = false;
 };
 
 }  // namespace curator

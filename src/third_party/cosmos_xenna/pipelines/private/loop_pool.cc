@@ -1,11 +1,14 @@
 #include "curator/third_party/cosmos_xenna/pipelines/private/loop_pool.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "curator/third_party/cosmos_xenna/utils/approx.h"
 
 namespace curator {
 namespace cosmos_xenna {
@@ -22,6 +25,10 @@ ray_utils::PoolParams stage_pool_params(const private_::PipelineConfig& config, 
     pool_params.worker_restart_interval_m = stage.spec.worker_restart_interval_m;
     pool_params.has_max_setup_failure_percentage = stage.spec.has_max_setup_failure_percentage;
     pool_params.max_setup_failure_percentage = stage.spec.max_setup_failure_percentage;
+    // stage.Params.modify_cuda_visible_devices_env_var (specs.py 550-555; the same rule as specs.cc 289-293): a stage
+    // that needs GPUs always sets CUDA_VISIBLE_DEVICES, a CPU stage follows clear_cuda_visible_devices_on_cpu_actors.
+    pool_params.modify_cuda_visible_devices_env_var =
+        utils::float_gt(stage.required_resources.gpus, 0.0) ? true : config.clear_cuda_visible_devices_on_cpu_actors;
     return pool_params;
 }
 
@@ -43,6 +50,13 @@ void LoopPool::add_actor_to_create(const scheduling::WorkerGroup& worker) {
     spec.id = worker.id;
     for (const scheduling::WorkerResources& allocation : worker.allocations) {
         spec.allocation_nodes.push_back(allocation.node);
+        // resources.WorkerResources.from_internal (the GPU part): each allocated GPU's offset in its node is turned
+        // into the node's GpuResources.index, which is what CUDA_VISIBLE_DEVICES names.
+        std::vector<std::size_t> gpu_indices;
+        for (const scheduling::GpuAllocation& gpu : allocation.gpus) {
+            gpu_indices.push_back(allocator_.get_gpu_index(allocation.node, gpu.offset));
+        }
+        spec.allocation_gpu_indices.push_back(gpu_indices);
     }
     // A non-SPMD group has one actor; its id and node are set when the pool creates it.
     spec.actors.push_back(ray_utils::ActorSpec());

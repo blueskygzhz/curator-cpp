@@ -26,7 +26,9 @@
 // code path as --executor loop). "pools" selects the older one-actor-pool-per-stage path, and is only used
 // when asked for explicitly. The loop sizes its pools from the cluster's CPUs: when --cluster-cpus is not
 // given they are read from the dashboard (--dashboard URL, default http://<host of --ray-address>:8265).
-// The loop does not place GPU stages yet; they are rejected (exit 2), and --executor pools runs them.
+// The GPUs are read the same way when a stage needs GPUs and --cluster-gpus is not given. The loop allocates GPUs
+// to stages, but a GPU actor cannot be placed on its allocation node through the Ray C++ API, so the run fails
+// when it starts that actor (see ray_actor_runtime.h); --executor pools runs GPU stages.
 //
 // Actor death (--actor-death, loop only): by default a stage actor that dies in the middle of a call fails the run
 // (exit 2, the message names the stage and the actor), as upstream cosmos-xenna does. --actor-death retry is a
@@ -248,15 +250,14 @@ int main(int argc, char** argv) {
 
         const bool loop = options.execution_path == curator::RayExecutionPath::kStreamingLoop;
         if (loop) {
+            bool needs_gpus = false;
             for (const curator::StagePlan& plan : plans) {
-                if (plan.resources.gpus > 0) {
-                    throw std::invalid_argument(
-                        plan.name + " requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools 显式选择旧路径");
-                }
+                needs_gpus = needs_gpus || plan.resources.gpus > 0;
             }
-            if (cluster_cpus.empty()) {
-                // The loop sizes its pools from the cluster's CPUs, which the C++ Ray API cannot query: the
-                // dashboard of the cluster is asked instead. A failure here stops the run (exit 2).
+            // The loop sizes its pools from the cluster's CPUs and, when a stage needs GPUs, from its GPUs; the C++
+            // Ray API cannot query them, so the dashboard of the cluster is asked instead. A failure here stops the
+            // run (exit 2).
+            if (cluster_cpus.empty() || (needs_gpus && cluster_gpus.empty())) {
                 std::string address = options.address;
                 if (address.empty()) {
                     if (const char* env_address = std::getenv("RAY_ADDRESS")) {
@@ -266,9 +267,16 @@ int main(int argc, char** argv) {
                 const std::string dashboard_url =
                     dashboard.empty() ? curator::dashboard_url_for_address(address) : dashboard;
                 const curator::ClusterCpus detected = curator::query_cluster_cpus(dashboard_url);
-                options.cluster_cpus = detected.cpus;
-                std::cerr << "curator-ray-api: detected " << detected.cpus << " CPUs on " << detected.live_nodes
-                          << " live node(s) from " << detected.dashboard << " (--cluster-cpus not given)\n";
+                if (cluster_cpus.empty()) {
+                    options.cluster_cpus = detected.cpus;
+                    std::cerr << "curator-ray-api: detected " << detected.cpus << " CPUs on " << detected.live_nodes
+                              << " live node(s) from " << detected.dashboard << " (--cluster-cpus not given)\n";
+                }
+                if (needs_gpus && cluster_gpus.empty()) {
+                    options.cluster_gpus = detected.gpus;
+                    std::cerr << "curator-ray-api: detected " << detected.gpus << " GPUs on " << detected.live_nodes
+                              << " live node(s) from " << detected.dashboard << " (--cluster-gpus not given)\n";
+                }
             }
         }
 
