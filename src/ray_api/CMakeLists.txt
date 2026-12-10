@@ -35,8 +35,11 @@ if(NOT EXISTS "${RAY_CPP_HOME}/include/ray/api.h" OR NOT EXISTS "${RAY_CPP_HOME}
     message(FATAL_ERROR "ray cpp package not found (set -DRAY_CPP_HOME=/path/to/ray/cpp)")
 endif()
 
-add_library(curator-ray-worker SHARED ray_worker.cc)
+add_library(curator-ray-worker SHARED ray_worker.cc partition_task.cc)
 add_executable(curator-ray-api ray_driver_main.cc)
+# The job entrypoint of curator-ray (src/ray_job.cc): partitions the input and runs one RunPartition
+# Ray task per partition on the cluster.
+add_executable(curator-ray-exec curator_ray_exec.cc)
 
 # The backends integration: driver-side executor-config merge / env-override
 # warning / sizing validation run against the ported C++ backends logic, and the
@@ -45,6 +48,7 @@ if(TARGET curator)
     # Top-level build: reuse the C++11 library as-is (old ABI matches).
     target_link_libraries(curator-ray-api PRIVATE curator)
     target_link_libraries(curator-ray-worker PRIVATE curator)
+    target_link_libraries(curator-ray-exec PRIVATE curator)
     target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc")
 else()
@@ -82,7 +86,7 @@ else()
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/resources.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/pipelines/private/specs.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/utils/approx.cc")
-    foreach(target curator-ray-worker curator-ray-api)
+    foreach(target curator-ray-worker curator-ray-api curator-ray-exec)
         target_sources(${target} PRIVATE
             "${CURATOR_ROOT}/src/backends/utils.cc"
             "${CURATOR_ROOT}/src/backends/pipeline_spec.cc"
@@ -111,6 +115,7 @@ else()
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/fragmentation_allocation_algorithms.cc"
         "${CURATOR_ROOT}/src/third_party/cosmos_xenna/scheduling/autoscaling_algorithms.cc"
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    target_sources(curator-ray-exec PRIVATE "${CURATOR_ROOT}/src/backends/job_partition.cc")
     target_sources(curator-ray-api PRIVATE
         "${CURATOR_ROOT}/src/backends/partition.cc"
         "${CURATOR_ROOT}/src/backends/ray.cc"
@@ -118,7 +123,7 @@ else()
         ${CURATOR_RAY_LOOP_SOURCES})
 endif()
 
-foreach(target curator-ray-worker curator-ray-api)
+foreach(target curator-ray-worker curator-ray-api curator-ray-exec)
     target_include_directories(${target} PRIVATE "${RAY_CPP_HOME}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_directories(${target} PRIVATE "${RAY_CPP_HOME}/lib")
@@ -133,6 +138,7 @@ endforeach()
 # The driver links the worker library for the RAY_REMOTE function pointer;
 # Ray workers run the same implementation loaded via code_search_path.
 target_link_libraries(curator-ray-api PRIVATE curator-ray-worker)
+target_link_libraries(curator-ray-exec PRIVATE curator-ray-worker)
 
 # Minimal in-process check for StageActor's setup/run retry and restart-signal behaviour
 # (ray_worker.cc): Init()/ProcessBatch() are plain C++ methods with no Ray dependency of their

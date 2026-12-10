@@ -31,38 +31,43 @@ PYTHONHASHSEED=42 python3 tests/score_filter_parity.py \
 
 ## 在 Ray 上运行（Ray 只做调度）
 
-`tools/curator_ray/` 是对标上游 `nemo_curator/backends` 的 Ray 执行层：
-`partitioning.py` 复刻 `FilePartitioningStage` 分组语义（`files_per_partition`
-按路径序顺序切分 / `blocksize` 按大小贪心打包 / 默认一文件一分区，512MB 防护），
-`executor.py` 每个分区提交一个 Ray task 运行 curator-cpp 子进程（一组文件一次
-调用 = 一个 batch，与上游 `JsonlReaderStage` 批边界一致），并复刻
-`backends/utils.py` 的 executor 配置深合并与 env_vars 覆盖告警。批语义与单机
-一致，严格对齐上游的条件是上游使用相同的分组参数读取。
+作业路径全部是 C++，运行时不需要 Python：
 
-CLI（`tools/ray_driver.py` 是 `files_per_partition=1` 的薄封装，输出镜像输入路径）：
+- `src/ray_job.cc` → `build2/curator-ray`：经 Ray Dashboard 的 Job Submission REST API 提交作业（见下文）。
+- `src/ray_api/curator_ray_exec.cc` → `curator-ray-exec`（作业入口，Ray C++ API，需 C++17，构建于 `build-rayapi`）：
+  - `src/backends/job_partition.cc` 复刻 `FilePartitioningStage` 分组语义（`files_per_partition`
+    按路径序顺序切分 / `blocksize` 按大小贪心打包，字节串与报错文案同上游 `parse_bytes`；
+    默认一文件一分区，512MB 防护）；
+  - 每个分区提交一个 `RunPartition` Ray task（`src/ray_api/partition_task.cc`，位于
+    `libcurator-ray-worker.so`），task 内 fork/exec curator-cpp（不经 shell），输出
+    `part-NNNNN.jsonl`。一组文件一次 curator-cpp 调用 = 一个 batch，与上游 `JsonlReaderStage`
+    批边界一致；环境变量为 worker 环境被 `env_vars` 覆盖后的结果（与 `executor.py` 一致）。
+- executor 配置的深合并与 env_vars 覆盖告警由 `curator-ray` 在提交前完成（`backends/utils.cc`）。
+
+直接运行入口（集群地址取自 `RAY_ADDRESS`，或 `--ray-address host:port`）：
 
 ```sh
-python3 -m curator_ray \
-    --curator-cpp ./build/curator-cpp \
+RAY_AUTH_MODE=token RAY_AUTH_TOKEN=$(cat ~/.ray/auth_token) ./build-rayapi/curator-ray-exec \
+    --curator-cpp ./build2/curator-cpp \
     --input-dir /data/in --output-dir /data/out \
-    --files-per-partition 8 \
-    --executor-config executor.json --existing-executor-config base.json \
-    --ray-address auto --verbose \
+    --files-per-partition 8 --verbose \
     -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
 ```
 
-`--` 之后是 curator-cpp pipeline 命令（不要传 `--input`，由 executor 按分区注入）。
+`--` 之后是 curator-cpp pipeline 命令（不要传 `--input`，由入口按分区注入）。
 失败分区列出在 stderr 并以非零码退出。
 
-已验证（本地 Ray，ray_data executor 对照）：20 文件 3000 行，`files_per_partition`
-= 1 与 = 3 两种分组下输出逐字节多重集一致；env 覆盖告警文案与上游逐字一致。
+已验证（ray 2.60.1 测试集群，4 个文件各 3000 行）：`files_per_partition=1`、
+`--blocksize 300KB`、`--blocksize 2MB` 三种分组的每个输出，与 curator-cpp CLI 按同样分区
+切分的结果逐字节一致；分区列表（`--verbose` 输出）与 Python 参考实现逐项一致。
 
 ### C++ 入口直接提交 Ray（curator-ray）
 
 `build2/curator-ray`（C++11，POSIX socket 手写 HTTP，零外部依赖）是生产入口：
 不经过 Python driver，直接调用 Ray Dashboard 的 Job Submission REST API 提交
-pipeline。Ray 官方 C++ API（libray_api）经实测不可用（2.60 上 local mode 崩溃、
-集群模式 Init 段错误），且要求 C++17，故弃用。
+pipeline。作业入口是 `curator-ray-exec`（C++17，libray_api，构建于 `build-rayapi`），
+经 `--ray-exec` 指定，缺省为与 `curator-ray` 同目录下的 `curator-ray-exec`；
+`libcurator-ray-worker.so` 须与其同目录。
 
 ```sh
 ray start --head   # 集群侧（需 token 鉴权，见 ray get-auth-token --generate）
@@ -70,7 +75,7 @@ ray start --head   # 集群侧（需 token 鉴权，见 ray get-auth-token --gen
 ./build2/curator-ray --dashboard http://<head>:8265 \
     --input-dir /data/in --output-dir /data/out \
     --files-per-partition 8 --curator-cpp ./build/curator-cpp \
-    --pkg-dir ./tools/curator_ray \
+    --ray-exec ./build-rayapi/curator-ray-exec \
     -- score-filter --filter word-count --min 5 --max 200 --score-field wc_score
 ```
 
@@ -79,15 +84,15 @@ ray start --head   # 集群侧（需 token 鉴权，见 ray get-auth-token --gen
 | 模式 | 语义 | 适用 |
 | --- | --- | --- |
 | `local`（默认） | entrypoint 用绝对路径，无打包 | driver 与集群共享文件系统 |
-| `upload` | staging（二进制+curator_ray 包+配置）打包上传 GCS 作 working_dir | 集群节点无预部署工件 |
+| `upload` | staging（curator-cpp、curator-ray-exec、libcurator-ray-worker.so）打包为 working_dir，经 Dashboard 上传 GCS；包名与 Ray 的 `get_uri_for_directory` 一致 | 集群节点无预部署工件 |
 | `remote` | `--working-dir-uri gcs://...` 指向预上传工件 | 工件走对象存储/CI 发布 |
 
 token 鉴权（Ray >= 2.59）：`--token` / `--token-file`（默认
 `~/.ray/auth_token`）。job 状态轮询、失败时自动拉取日志尾部；exit code 与
 job 结果一致。
 
-已验证（本地 head，20 文件 3000 行，files_per_partition=3 对照上游 ray_data
-executor）：local 与 upload 两种模式输出逐字节多重集一致。
+已验证（ray 2.60.1 测试集群，4 个文件各 3000 行，`files_per_partition=1`）：
+local、upload、remote 三种模式的作业均 SUCCEEDED，四个输出文件与 CLI 参考逐字节一致。
 
 ### Task 级直连：curator-ray-api（Ray C++ API）
 
@@ -111,12 +116,10 @@ RAY_ADDRESS=auto ./build-rayapi/curator-ray-api \
 1. **libray_api 头文件写死 C++17**（`std::string_view`），C++11/C++14 均无法编译；
    故仅这两个 target 用 C++17（独立子项目或主编译器 ≥ gcc 7 时自动纳入主构建），
    库本体保持 C++11。
-2. **pip 版 libray_api（ray 2.60）运行时损坏**：`ray::Init` 内
-   `ConfigInternal::Init` 必然 SIGSEGV（local mode 为 `std::length_error`），
-   与各标准/调用方式无关（gdb 栈确认崩在预编译 .so 内）。代码已按公开 API 完整
-   实现并验证到 Init 之前（编译、链接、函数注册、分区全部就绪），待 Ray 修复该
-   组件或换用可用版本后即能跑通，无需改代码。生产环境在此之前请使用
-   `curator-ray`（REST Job API，上一节）。
+2. **运行时验证范围**：本仓库在 ray 2.60.1 测试集群上以显式地址（`host:port`）调用
+   `ray::Init` 正常，`curator-ray-exec` 与 `curator-ray-api` 均已在其上完成作业。进程内
+   local mode（不给地址）未在本次验证。生产环境也可继续使用 `curator-ray`（REST Job API，
+   上一节）作为提交入口。
 ```
 
 ## 功能覆盖

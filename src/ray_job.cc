@@ -1,30 +1,40 @@
 // curator-ray: submit curator-cpp pipelines to a Ray cluster from C++.
 //
-// The C++ binary is the production entry point. It talks to the Ray dashboard's
-// Job Submission HTTP API (the officially supported, language-neutral integration
-// surface), staging the curator-cpp binary together with the tools/curator_ray
-// scheduler package as the job's working_dir so the job is self-contained.
+// The C++ binary is the production entry point. It talks to the Ray dashboard's Job Submission HTTP
+// API (the officially supported, language-neutral integration surface). The job's entrypoint is
+// curator-ray-exec (src/ray_api): the Ray C++ driver that partitions the input and runs one
+// RunPartition task per partition on the cluster, each one running the curator-cpp CLI. Nothing in
+// the job path runs Python.
 //
 // Usage:
 //   curator-ray --dashboard http://127.0.0.1:8265 \
 //       --input-dir /data/in --output-dir /data/out \
 //       --files-per-partition 8 --curator-cpp ./build/curator-cpp \
-//       --pkg-dir ./tools/curator_ray \
+//       --ray-exec ./build-rayapi/curator-ray-exec \
 //       -- score-filter --filter word-count --min 5 --max 200 --score-field wc
 //
 // Notes:
-//   * --input-dir/--output-dir must be visible from the cluster (shared storage).
+//   * --mode local (default): the cluster shares this host's filesystem and runs the binaries in
+//     place. --mode upload: stages curator-cpp, curator-ray-exec and libcurator-ray-worker.so into a
+//     temp directory and uploads it as a Ray working_dir package (gcs://_ray_pkg_<hash>.zip, the name
+//     Ray computes for that directory); the job unpacks it and runs from there. --mode remote: the
+//     package named by --working-dir-uri already holds those three files.
+//   * --ray-exec defaults to curator-ray-exec next to this binary (not needed in remote mode).
+//     libcurator-ray-worker.so must sit next to curator-ray-exec: the Ray workers load it from there.
+//   * --input-dir/--output-dir must be visible from the cluster (shared storage) in local mode.
 //   * Token auth (Ray >= 2.59): --token, --token-file, or the default
 //     ~/.ray/auth_token (see `ray get-auth-token --generate`).
 //   * Everything after `--` is the curator-cpp pipeline command.
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "curator/backends/ray_package.h"
 #include "curator/backends/utils.h"
 #include "curator/stages/detail/fragments.h"
 #include "curator/stages/text/io/jsonl.h"
@@ -38,6 +48,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -70,7 +81,8 @@ std::string url_host(const std::string& url, std::string* port, std::string* pat
 
 HttpResponse http_request(const std::string& method, const std::string& url,
                           const std::vector<std::pair<std::string, std::string>>& headers,
-                          const std::string& body, int timeout_seconds) {
+                          const std::string& body, int timeout_seconds,
+                          const char* content_type = "application/json") {
     std::string port, path;
     const std::string host = url_host(url, &port, &path);
 
@@ -108,7 +120,7 @@ HttpResponse http_request(const std::string& method, const std::string& url,
         request << header.first << ": " << header.second << "\r\n";
     }
     if (!body.empty()) {
-        request << "Content-Type: application/json\r\n"
+        request << "Content-Type: " << content_type << "\r\n"
                 << "Content-Length: " << body.size() << "\r\n";
     }
     request << "\r\n";
@@ -222,14 +234,23 @@ std::string json_find_string(const std::string& json, const std::string& key) {
 
 // ---- staging ------------------------------------------------------------------------------
 
+// Copies a file with its permission bits, so the staged binaries stay executable in the package.
 bool copy_file(const std::string& from, const std::string& to) {
+    struct stat info;
+    if (stat(from.c_str(), &info) != 0) {
+        return false;
+    }
     std::ifstream in(from.c_str(), std::ios::binary);
     if (!in) {
         return false;
     }
     std::ofstream out(to.c_str(), std::ios::binary | std::ios::trunc);
     out << in.rdbuf();
-    return static_cast<bool>(out);
+    out.close();
+    if (!out) {
+        return false;
+    }
+    return chmod(to.c_str(), info.st_mode & 07777) == 0;
 }
 
 std::string make_staging_dir() {
@@ -238,6 +259,28 @@ std::string make_staging_dir() {
         throw std::runtime_error("mkdtemp() failed: " + std::string(std::strerror(errno)));
     }
     return templ;
+}
+
+// Removes a staging tree created by this process.
+void remove_tree(const std::string& path) {
+    struct stat info;
+    if (lstat(path.c_str(), &info) != 0) {
+        return;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        if (DIR* handle = opendir(path.c_str())) {
+            while (dirent* entry = readdir(handle)) {
+                const std::string name = entry->d_name;
+                if (name != "." && name != "..") {
+                    remove_tree(path + "/" + name);
+                }
+            }
+            closedir(handle);
+        }
+        rmdir(path.c_str());
+    } else {
+        unlink(path.c_str());
+    }
 }
 
 std::string base_name(const std::string& path) {
@@ -273,9 +316,71 @@ std::string shell_quote(const std::string& arg) {
     return out;
 }
 
+// The directory of the running executable (/proc/self/exe), or "." when unknown.
+std::string own_directory() {
+    char self[4096];
+    const ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (length <= 0) {
+        return ".";
+    }
+    self[length] = '\0';
+    return dir_name(self);
+}
+
+// Owns the upload mode's staging directory: removed on every exit path, kept with --keep-staging.
+class StagingDirectory {
+public:
+    StagingDirectory(std::string path, bool keep) : path_(std::move(path)), keep_(keep) {}
+    StagingDirectory(const StagingDirectory&) = delete;
+    StagingDirectory& operator=(const StagingDirectory&) = delete;
+    ~StagingDirectory() {
+        if (path_.empty()) {
+            return;
+        }
+        if (keep_) {
+            std::cerr << "curator-ray: staging kept at " << path_ << "\n";
+        } else {
+            remove_tree(path_);
+        }
+    }
+
+private:
+    std::string path_;
+    bool keep_;
+};
+
+bool is_regular_file(const std::string& path) {
+    struct stat info;
+    return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+// Uploads the staged directory as a working_dir package (the dashboard's package endpoint, the one
+// dashboard_sdk._upload_package uses) and returns its gcs:// URI. The name is the one Ray computes
+// for that directory.
+std::string upload_working_dir(const std::string& dashboard, const std::string& token,
+                               const std::string& directory) {
+    const std::string uri = curator::ray_package_uri_for_directory(directory);
+    const std::string archive = curator::ray_package_zip(directory);
+    const std::string name = uri.substr(std::string("gcs://").size());
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (!token.empty()) {
+        headers.emplace_back("x-ray-authorization", "Bearer " + token);
+    }
+    const HttpResponse response = http_request("PUT", dashboard + "/api/packages/gcs/" + name,
+                                               headers, archive, 300, "application/octet-stream");
+    if (response.status != 200) {
+        throw std::runtime_error(
+            "working_dir upload failed (HTTP " + std::to_string(response.status) + "): " +
+            response.body.substr(0, 300) +
+            "; use --mode local on a shared filesystem or --mode remote with a pre-uploaded "
+            "--working-dir-uri");
+    }
+    return uri;
+}
+
 int run(int argc, char** argv) {
     std::string dashboard, token, token_file = "~/.ray/auth_token", submission_id;
-    std::string input_dir, output_dir, cpp_path, pkg_dir = "tools/curator_ray";
+    std::string input_dir, output_dir, cpp_path, ray_exec;
     std::string files_per_partition, blocksize, executor_config, existing_config, env_vars;
     std::string mode = "local", working_dir_uri;
     bool verbose = false, keep_staging = false;
@@ -296,7 +401,7 @@ int run(int argc, char** argv) {
         else if (arg == "--input-dir") input_dir = value("--input-dir");
         else if (arg == "--output-dir") output_dir = value("--output-dir");
         else if (arg == "--curator-cpp") cpp_path = value("--curator-cpp");
-        else if (arg == "--pkg-dir") pkg_dir = value("--pkg-dir");
+        else if (arg == "--ray-exec") ray_exec = value("--ray-exec");
         else if (arg == "--mode") mode = value("--mode");
         else if (arg == "--working-dir-uri") working_dir_uri = value("--working-dir-uri");
         else if (arg == "--files-per-partition") files_per_partition = value("--files-per-partition");
@@ -318,7 +423,7 @@ int run(int argc, char** argv) {
     if (dashboard.empty() || input_dir.empty() || output_dir.empty()) {
         throw std::invalid_argument("usage: curator-ray --dashboard URL --input-dir DIR "
                                     "--output-dir DIR --curator-cpp PATH "
-                                    "[--mode local|upload|remote] [--working-dir-uri URI] "
+                                    "[--ray-exec PATH] [--mode local|upload|remote] [--working-dir-uri URI] "
                                     "[--files-per-partition N | --blocksize S] "
                                     "[--token TOKEN | --token-file PATH] "
                                     "[--executor-config PATH] [--existing-executor-config PATH] "
@@ -331,6 +436,10 @@ int run(int argc, char** argv) {
     if (mode == "remote" && working_dir_uri.empty()) {
         throw std::invalid_argument("--mode remote requires --working-dir-uri "
                                     "(a gcs:// or https:// URI)");
+    }
+    if (!files_per_partition.empty() && !blocksize.empty()) {
+        throw std::invalid_argument("Both 'files_per_partition' and 'blocksize' were specified, "
+                                    "but only one is allowed");
     }
     if (pipeline.empty()) {
         throw std::invalid_argument("provide the curator-cpp pipeline command after --");
@@ -363,12 +472,10 @@ int run(int argc, char** argv) {
     }
 
     // Resolve the job payload layout per mode:
-    //   local : no packaging; the cluster shares the filesystem, entrypoint uses
-    //           absolute paths.
-    //   upload: stage binary + curator_ray package + configs into a temp dir, upload
-    //           it as a runtime_env working_dir package (gcs:// URI) via the helper.
-    //   remote: the user uploaded the working_dir already; --working-dir-uri points
-    //           at it and the entrypoint uses paths inside it.
+    //   local : no packaging; the cluster shares the filesystem, the entrypoint uses absolute paths.
+    //   upload: stage the binaries into a temp dir and upload it as a runtime_env working_dir package.
+    //   remote: the user uploaded the working_dir already; --working-dir-uri points at it and the
+    //           entrypoint uses paths inside it.
     const auto absolute = [](const std::string& path) {
         char resolved[4096];
         if (realpath(path.c_str(), resolved) == nullptr) {
@@ -377,40 +484,60 @@ int run(int argc, char** argv) {
         return std::string(resolved);
     };
     cpp_path = absolute(cpp_path);
-    pkg_dir = absolute(pkg_dir);
     executor_config = executor_config.empty() ? "" : absolute(executor_config);
     existing_config = existing_config.empty() ? "" : absolute(existing_config);
-
-    const bool packaged = mode != "local";
-    std::string staging, cpp_in_job, pkg_in_job;
-    if (packaged) {
-        staging = make_staging_dir();
-        cpp_in_job = "./curator-cpp";
-        pkg_in_job = "./curator_ray";
-    } else {
-        cpp_in_job = cpp_path;
-        pkg_in_job = pkg_dir;
+    if (ray_exec.empty()) {
+        ray_exec = own_directory() + "/curator-ray-exec";
+    }
+    if (mode != "remote") {
+        if (!is_regular_file(ray_exec)) {
+            throw std::invalid_argument(
+                "curator-ray-exec not found: " + ray_exec +
+                " (build it with: cmake -S src/ray_api -B build-rayapi -DCMAKE_CXX_COMPILER=g++-12 && "
+                "cmake --build build-rayapi, then pass --ray-exec)");
+        }
+        ray_exec = absolute(ray_exec);
     }
 
-    try {
-        if (packaged) {
-            if (!copy_file(cpp_path, staging + "/curator-cpp")) {
-                throw std::runtime_error("cannot copy " + cpp_path + " into staging dir");
-            }
-            const std::string copy_cmd = "cp -r " + shell_quote(pkg_dir) + " " +
-                                         shell_quote(staging + "/curator_ray") +
-                                         " 2>/dev/null";
-            if (std::system(copy_cmd.c_str()) != 0) {
-                throw std::runtime_error("cannot copy curator_ray package from " + pkg_dir);
+    const bool packaged = mode != "local";
+    std::string staging;
+    std::string cpp_in_job = cpp_path;
+    std::string exec_in_job = ray_exec;
+    if (packaged) {
+        cpp_in_job = "./curator-cpp";
+        exec_in_job = "./curator-ray-exec";
+    }
+    if (mode == "upload") {
+        staging = make_staging_dir();
+    }
+    const StagingDirectory staging_guard(staging, keep_staging);
+
+    {
+        if (mode == "upload") {
+            const std::string worker_library = dir_name(ray_exec) + "/libcurator-ray-worker.so";
+            if (!copy_file(cpp_path, staging + "/curator-cpp") ||
+                !copy_file(ray_exec, staging + "/curator-ray-exec") ||
+                !copy_file(worker_library, staging + "/libcurator-ray-worker.so")) {
+                throw std::runtime_error("cannot stage curator-cpp, curator-ray-exec and "
+                                         "libcurator-ray-worker.so (the last must sit next to "
+                                         "curator-ray-exec)");
             }
         }
 
-        // Executor configs are processed here, in C++, against the ported
-        // backends/utils.py logic (the authority; the Python scheduler only keeps
-        // its own mirror for standalone use): deep-merge, env override warning,
-        // num_workers_per_node validation, then env_vars flow into the job's
-        // runtime_env so every task inherits them.
+        // Executor configs are processed here, in C++, against the ported backends/utils.py logic
+        // (the authority): deep-merge, env override warning, num_workers_per_node validation, then
+        // env_vars flow into the job's runtime_env and to every partition's curator-cpp run.
         std::vector<std::pair<std::string, std::string>> job_env;
+        // Python dict semantics: a repeated key keeps its first position and takes the last value.
+        const auto add_env = [&job_env](const std::string& key, const std::string& value) {
+            for (auto& var : job_env) {
+                if (var.first == key) {
+                    var.second = value;
+                    return;
+                }
+            }
+            job_env.emplace_back(key, value);
+        };
         {
             const auto read_config = [](const std::string& path) {
                 std::ifstream in(path.c_str());
@@ -460,7 +587,7 @@ int run(int argc, char** argv) {
                 if (vars_it != runtime_env.end() &&
                     curator::detail::fragment_is_object(vars_it->second)) {
                     for (const auto& var : curator::decode_json_object(vars_it->second)) {
-                        job_env.emplace_back(var.first, curator::decode_json_string(var.second));
+                        add_env(var.first, curator::decode_json_string(var.second));
                     }
                 }
             }
@@ -468,44 +595,32 @@ int run(int argc, char** argv) {
         if (!env_vars.empty()) {
             // --env-vars JSON object, merged last (wins over config env_vars).
             for (const auto& var : curator::decode_json_object(env_vars)) {
-                job_env.emplace_back(var.first, curator::decode_json_string(var.second));
+                add_env(var.first, curator::decode_json_string(var.second));
             }
         }
+        // The same env_vars as the --env-vars argument of curator-ray-exec: executor.py ran every
+        // partition's curator-cpp with dict(os.environ) updated by them.
+        std::ostringstream env_json;
+        env_json << "{";
+        for (std::size_t i = 0; i < job_env.size(); ++i) {
+            env_json << (i ? ", " : "") << "\"" << json_escape(job_env[i].first) << "\": \""
+                     << json_escape(job_env[i].second) << "\"";
+        }
+        env_json << "}";
 
         std::string working_dir = working_dir_uri;
         if (mode == "upload") {
-            const std::string helper = pkg_dir + "/upload_pkg.py";
-            const std::string command = "python3 " + shell_quote(helper) + " " +
-                                        shell_quote(dashboard) + " " +
-                                        (token.empty() ? "-" : shell_quote(token)) + " " +
-                                        shell_quote(staging) + " 2>/dev/null";
-            char buffer[1024];
-            std::string uri;
-            if (FILE* pipe = popen(command.c_str(), "r")) {
-                while (fgets(buffer, sizeof buffer, pipe) != nullptr) {
-                    uri += buffer;
-                }
-                if (pclose(pipe) != 0 || uri.empty()) {
-                    throw std::runtime_error(
-                        "working_dir upload failed (tools/curator_ray/upload_pkg.py); "
-                        "use --mode local on a shared filesystem or --mode remote "
-                        "with a pre-uploaded --working-dir-uri");
-                }
-            }
-            while (!uri.empty() && (uri.back() == '\n' || uri.back() == '\r')) {
-                uri.pop_back();
-            }
-            working_dir = uri;
+            working_dir = upload_working_dir(dashboard, token, staging);
             std::cerr << "curator-ray: uploaded working_dir " << working_dir << "\n";
         }
 
-        // entrypoint runs inside the unpacked working_dir when packaged.
+        // The entrypoint runs inside the unpacked working_dir when packaged.
         std::ostringstream entrypoint;
         if (packaged) {
-            entrypoint << "chmod +x " << shell_quote(cpp_in_job) << " && ";
+            entrypoint << "chmod +x " << shell_quote(cpp_in_job) << " " << shell_quote(exec_in_job)
+                       << " && ";
         }
-        entrypoint << "PYTHONPATH=" << shell_quote(dir_name(pkg_in_job)) << " "
-                   << "python3 -m curator_ray "
+        entrypoint << shell_quote(exec_in_job) << " "
                    << "--curator-cpp " << shell_quote(cpp_in_job) << " "
                    << "--input-dir " << shell_quote(input_dir) << " "
                    << "--output-dir " << shell_quote(output_dir) << " ";
@@ -514,6 +629,9 @@ int run(int argc, char** argv) {
         }
         if (!blocksize.empty()) {
             entrypoint << "--blocksize " << shell_quote(blocksize) << " ";
+        }
+        if (!job_env.empty()) {
+            entrypoint << "--env-vars " << shell_quote(env_json.str()) << " ";
         }
         if (verbose) {
             entrypoint << "--verbose ";
@@ -525,23 +643,10 @@ int run(int argc, char** argv) {
 
         std::ostringstream payload;
         payload << "{\"entrypoint\": \"" << json_escape(entrypoint.str()) << "\"";
-        // The Ray workers spawned by the job must also see the curator_ray package:
-        // PYTHONPATH via runtime_env env_vars covers entrypoint and workers alike.
-        std::string pythonpath = packaged ? "." : dir_name(pkg_dir);
-        std::string merged_pythonpath = pythonpath;
-        for (const auto& var : job_env) {
-            if (var.first == "PYTHONPATH" && !var.second.empty()) {
-                merged_pythonpath = pythonpath + ":" + var.second;
-            }
-        }
-        payload << ", \"runtime_env\": {"
-                << "\"env_vars\": {"
-                << "\"PYTHONPATH\": \"" << json_escape(merged_pythonpath) << "\"";
-        for (const auto& var : job_env) {
-            if (var.first != "PYTHONPATH") {
-                payload << ", \"" << json_escape(var.first) << "\": \""
-                        << json_escape(var.second) << "\"";
-            }
+        payload << ", \"runtime_env\": {\"env_vars\": {";
+        for (std::size_t i = 0; i < job_env.size(); ++i) {
+            payload << (i ? ", " : "") << "\"" << json_escape(job_env[i].first) << "\": \""
+                    << json_escape(job_env[i].second) << "\"";
         }
         payload << "}";
         if (packaged) {
@@ -609,16 +714,6 @@ int run(int argc, char** argv) {
         }
         std::cerr << "curator-ray: job " << job_id << " SUCCEEDED\n";
         return 0;
-    } catch (...) {
-        if (!staging.empty()) {
-            if (!keep_staging) {
-                const std::string rm = "rm -rf " + shell_quote(staging) + " 2>/dev/null";
-                std::system(rm.c_str());
-            } else {
-                std::cerr << "curator-ray: staging kept at " << staging << "\n";
-            }
-        }
-        throw;
     }
 }
 

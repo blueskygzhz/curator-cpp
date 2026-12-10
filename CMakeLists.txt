@@ -11,6 +11,8 @@ add_library(curator STATIC
     src/backends/internal/raft/ray_comms.cc
     src/backends/local.cc
     src/backends/partition.cc
+    src/backends/job_partition.cc
+    src/backends/ray_package.cc
     src/backends/pipeline_spec.cc
     src/backends/ray_actor_pool/executor.cc
     src/backends/ray_actor_pool/utils.cc
@@ -145,6 +147,12 @@ if(BUILD_TESTING)
     add_executable(curator-partition-tests tests/partition_test.cc)
     target_link_libraries(curator-partition-tests PRIVATE curator::curator)
     add_test(NAME curator.partition COMMAND curator-partition-tests)
+    add_executable(curator-job-partition-tests tests/job_partition_test.cc)
+    target_link_libraries(curator-job-partition-tests PRIVATE curator::curator)
+    add_test(NAME curator.job_partition COMMAND curator-job-partition-tests)
+    add_executable(curator-ray-package-tests tests/ray_package_test.cc)
+    target_link_libraries(curator-ray-package-tests PRIVATE curator::curator)
+    add_test(NAME curator.ray_package COMMAND curator-ray-package-tests)
     add_executable(curator-stage-registry-tests tests/stage_registry_test.cc)
     target_link_libraries(curator-stage-registry-tests PRIVATE curator::curator)
     add_test(NAME curator.stage_registry COMMAND curator-stage-registry-tests)
