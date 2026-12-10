@@ -21,6 +21,14 @@
 //
 // Without --ray-address the driver runs libray_api in local mode (it starts its own single-node
 // cluster), which needs no token and no node address.
+//
+// Executors (--executor): the default is "loop", the C++ port of cosmos-xenna's scheduler (the same
+// code path as --executor loop). "pools" selects the older one-actor-pool-per-stage path, and is only used
+// when asked for explicitly. The loop sizes its pools from the cluster's CPUs: when --cluster-cpus is not
+// given they are read from the dashboard (--dashboard URL, default http://<host of --ray-address>:8265).
+// The loop does not place GPU stages yet; they are rejected (exit 2), and --executor pools runs them.
+
+#include "cluster_cpus.h"
 
 #include "curator/backends/partition.h"
 #include "curator/backends/pipeline_spec.h"
@@ -115,7 +123,7 @@ std::string directory_of(const std::string& path) {
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
-    std::string executor, worker_cpus;
+    std::string executor, worker_cpus, dashboard;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -137,6 +145,7 @@ int main(int argc, char** argv) {
             else if (arg == "--executor") executor = value("--executor");
             else if (arg == "--worker-cpus") worker_cpus = value("--worker-cpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
+            else if (arg == "--dashboard") dashboard = value("--dashboard");
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
                 options.existing_executor_config = value("--existing-executor-config");
@@ -150,8 +159,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
-                "[--executor pools|loop] [--worker-cpus N] "
-                "[--ray-address HOST:PORT] [--executor-config JSON_FILE] "
+                "[--executor loop|pools] [--worker-cpus N] "
+                "[--ray-address HOST:PORT] [--dashboard URL] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
         if (!files_per_partition.empty() && !blocksize.empty()) {
@@ -183,12 +192,13 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("--cluster-gpus must be positive");
             }
         }
-        if (executor.empty() || executor == "pools") {
-            options.execution_path = curator::RayExecutionPath::kStageActorPools;
-        } else if (executor == "loop") {
+        // loop is the default; "loop" is also accepted as the explicit name of the default.
+        if (executor.empty() || executor == "loop") {
             options.execution_path = curator::RayExecutionPath::kStreamingLoop;
+        } else if (executor == "pools") {
+            options.execution_path = curator::RayExecutionPath::kStageActorPools;
         } else {
-            throw std::invalid_argument("--executor must be 'pools' (default) or 'loop'");
+            throw std::invalid_argument("--executor must be 'loop' (default) or 'pools'");
         }
         if (!worker_cpus.empty()) {
             options.worker_cpus = std::atof(worker_cpus.c_str());
@@ -200,6 +210,32 @@ int main(int argc, char** argv) {
             curator::read_pipeline_description(pipeline_path);
         const std::vector<curator::StagePlan> plans =
             curator::plan_stages(description.stages, options.node_count);
+
+        const bool loop = options.execution_path == curator::RayExecutionPath::kStreamingLoop;
+        if (loop) {
+            for (const curator::StagePlan& plan : plans) {
+                if (plan.resources.gpus > 0) {
+                    throw std::invalid_argument(
+                        plan.name + " requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools 显式选择旧路径");
+                }
+            }
+            if (cluster_cpus.empty()) {
+                // The loop sizes its pools from the cluster's CPUs, which the C++ Ray API cannot query: the
+                // dashboard of the cluster is asked instead. A failure here stops the run (exit 2).
+                std::string address = options.address;
+                if (address.empty()) {
+                    if (const char* env_address = std::getenv("RAY_ADDRESS")) {
+                        address = env_address;
+                    }
+                }
+                const std::string dashboard_url =
+                    dashboard.empty() ? curator::dashboard_url_for_address(address) : dashboard;
+                const curator::ClusterCpus detected = curator::query_cluster_cpus(dashboard_url);
+                options.cluster_cpus = detected.cpus;
+                std::cerr << "curator-ray-api: detected " << detected.cpus << " CPUs on " << detected.live_nodes
+                          << " live node(s) from " << detected.dashboard << " (--cluster-cpus not given)\n";
+            }
+        }
 
         const auto files = list_files(input_dir, ".jsonl");
         if (files.empty()) {

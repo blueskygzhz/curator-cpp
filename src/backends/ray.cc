@@ -844,15 +844,16 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
     if (options_.verbose) {
         std::cerr << "curator-ray-api: loop execution mode " << (batch_mode ? "BATCH" : "STREAMING") << "\n";
     }
-    if (options_.cluster_cpus <= 0) {
-        throw std::invalid_argument(
-            "--executor loop needs --cluster-cpus: the scheduler sizes the pools from the declared CPUs");
-    }
     for (const StagePlan& plan : plans) {
         if (plan.resources.gpus > 0) {
-            throw std::invalid_argument(plan.name + " requests GPUs, which --executor loop does not place yet; "
-                                                    "use the default executor for GPU stages");
+            throw std::invalid_argument(plan.name + " requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools "
+                                                    "显式选择旧路径");
         }
+    }
+    if (options_.cluster_cpus <= 0) {
+        throw std::invalid_argument(
+            "the loop needs the cluster's CPUs to size the pools: set cluster_cpus (--cluster-cpus, or let the driver "
+            "read them from the dashboard)");
     }
 
     // The scheduler's config (the upstream PipelineConfig fields the loop reads).

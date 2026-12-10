@@ -36,7 +36,7 @@ if(NOT EXISTS "${RAY_CPP_HOME}/include/ray/api.h" OR NOT EXISTS "${RAY_CPP_HOME}
 endif()
 
 add_library(curator-ray-worker SHARED ray_worker.cc partition_task.cc)
-add_executable(curator-ray-api ray_driver_main.cc)
+add_executable(curator-ray-api ray_driver_main.cc cluster_cpus.cc)
 # The job entrypoint of curator-ray (src/ray_job.cc): partitions the input and runs one RunPartition
 # Ray task per partition on the cluster.
 add_executable(curator-ray-exec curator_ray_exec.cc)

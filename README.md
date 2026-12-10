@@ -105,7 +105,7 @@ local、upload、remote 三种模式的作业均 SUCCEEDED，四个输出文件�
 cmake -S src/ray_api -B build-rayapi -DCMAKE_CXX_COMPILER=g++-12 \
     && cmake --build build-rayapi
 ray start --head --port 6379
-RAY_ADDRESS=auto ./build-rayapi/curator-ray-api \
+./build-rayapi/curator-ray-api --ray-address <head>:6379 \
     --input-dir /data/in --output-dir /data/out \
     --files-per-partition 8 --curator-cpp ./build/curator-cpp \
     -- score-filter --filter word-count --min 5 --max 200 --score-field wc
@@ -120,6 +120,39 @@ RAY_ADDRESS=auto ./build-rayapi/curator-ray-api \
    `ray::Init` 正常，`curator-ray-exec` 与 `curator-ray-api` 均已在其上完成作业。进程内
    local mode（不给地址）未在本次验证。生产环境也可继续使用 `curator-ray`（REST Job API，
    上一节）作为提交入口。
+
+### curator-ray-api 执行器：默认 loop
+
+`curator-ray-api` 用 `--executor` 选择执行器：
+
+| 选项 | 含义 |
+| --- | --- |
+| 不给（默认）/ `--executor loop` | 默认执行器。C++ 移植的 cosmos-xenna 调度（`run_pipeline` 的 loop，`src/backends/ray.cc` 的 `run_pipeline_loop`）：调度器按集群 CPU 数决定各阶段的 actor 数并自动扩缩，STREAMING 与 BATCH 两种 `execution_mode` 都走这条路径。`loop` 是默认值的显式写法，保留为兼容别名。 |
+| `--executor pools` | 旧路径（`kStageActorPools`）：每个阶段一个固定大小的 actor pool，由 driver 按 STREAMING/BATCH 顺序投喂数据。只在显式指定时使用，代码未改动，可用于对照与回归。 |
+
+**`--cluster-cpus` 自动检测（loop）**：loop 需要集群 CPU 总数来决定 pool 大小。C++ Ray API 没有资源查询接口，因此未给 `--cluster-cpus` 时，驱动读取 dashboard 的 `GET /nodes?view=summary`，把所有 `raylet.state` 为 `ALIVE` 的节点的 `raylet.resourcesTotal.CPU` 相加。
+
+- dashboard 地址默认为 `http://<--ray-address 的 host>:8265`；未给 `--ray-address` 时取环境变量 `RAY_ADDRESS`。两者都没有时（进程内 local mode 无集群地址）无法推导，须给 `--dashboard` 或 `--cluster-cpus`。`--dashboard URL` 可覆盖（仅用于这次检测，只接受 `http://`）。
+- 注意：dashboard 默认只监听 `--webui` 所指地址（`ray start --head` 默认为 `127.0.0.1`），此时需用 `--dashboard http://127.0.0.1:8265`，或让 dashboard 监听可达的地址。
+- 鉴权：依次取 `RAY_AUTH_TOKEN`、`RAY_AUTH_TOKEN_PATH` 指向的文件、`~/.ray/auth_token`，以 `x-ray-authorization: Bearer <token>` 发送。
+- 检测到的值输出到 stderr，例如 `curator-ray-api: detected 32 CPUs on 1 live node(s) from http://<head>:8265 (--cluster-cpus not given)`。
+- 读取失败（连接不上、鉴权被拒、非 200、无存活节点、响应无法解析）一律报错并以退出码 2 结束，不会静默退回其他值。显式 `--cluster-cpus N` 优先，此时不访问 dashboard。
+- 检测不改变 `--num-nodes`（默认 1）。该值既用于 `num_workers_per_node` 的展开，也用于调度器的节点切分（CPU 总数除以节点数），多节点集群应按实际节点数显式给出。
+
+**GPU 限制**：loop 尚未放置 GPU 阶段。流水线中任一阶段 `gpus > 0` 时，默认执行器在连接 Ray 之前以退出码 2 拒绝，消息为 `<阶段> requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools 显式选择旧路径`，不会静默回退。需要 GPU 阶段时显式使用 `--executor pools`（并给出 `--cluster-gpus`）。
+
+```sh
+# 默认 loop，CPU 数从 dashboard 读取
+./build-rayapi/curator-ray-api --ray-address <head>:6379 \
+    --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
+
+# 显式 CPU 数（不访问 dashboard）
+./build-rayapi/curator-ray-api --ray-address <head>:6379 --cluster-cpus 32 \
+    --input-dir /data/in --output-dir /data/out --pipeline pipeline.json
+
+# GPU 阶段：显式选择旧路径
+./build-rayapi/curator-ray-api --ray-address <head>:6379 --executor pools --cluster-gpus 1 \
+    --input-dir /data/in --output-dir /data/out --pipeline pipeline-gpu.json
 ```
 
 ## 功能覆盖

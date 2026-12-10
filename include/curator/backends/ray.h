@@ -26,16 +26,19 @@
 
 namespace curator {
 
-// Which scheduler run_pipeline uses.
-//   kStageActorPools (default): one actor pool per stage, fed by the driver in STREAMING or BATCH order.
-//   kStreamingLoop (--executor loop): the ported cosmos-xenna run_pipeline schedules the pools, and its autoscaler sizes
-//     them. execution_mode selects the loop: STREAMING runs the streaming loop (streaming_loop.h, with the autoscaler),
-//     BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus.
-enum class RayExecutionPath { kStageActorPools, kStreamingLoop };
+// Which scheduler run_pipeline uses. The streaming/batch loop is the default: curator-ray-api runs it unless
+// --executor pools is given.
+//   kStreamingLoop (default, --executor loop): the ported cosmos-xenna run_pipeline schedules the pools, and its
+//     autoscaler sizes them. execution_mode selects the loop: STREAMING runs the streaming loop (streaming_loop.h, with
+//     the autoscaler), BATCH runs the batch loop (batch.h, one stage after another). It needs cluster_cpus and rejects
+//     GPU stages (not placed by the loop yet).
+//   kStageActorPools (--executor pools): the older path, one actor pool per stage, fed by the driver in STREAMING or
+//     BATCH order. It is used only when selected explicitly.
+enum class RayExecutionPath { kStreamingLoop, kStageActorPools };
 
 struct RayExecutorOptions {
     // Scheduler of run_pipeline (see RayExecutionPath).
-    RayExecutionPath execution_path = RayExecutionPath::kStageActorPools;
+    RayExecutionPath execution_path = RayExecutionPath::kStreamingLoop;
     // kStreamingLoop only: CPUs each non-barrier worker reserves, in the scheduler and on Ray. 0 keeps the stage's
     // own cpus. Needed to run two 20-worker stages on a 32-CPU cluster, where the stages' default of 1 CPU each
     // would be refused (40 > 30 usable CPUs, as upstream refuses it).
@@ -55,7 +58,8 @@ struct RayExecutorOptions {
     long long node_count = 1;
     // Total CPUs the cluster offers, declared by the operator (--cluster-cpus). libray_api exposes no
     // resource query, so when this is set the driver rejects, before starting anything, a stage whose
-    // num_workers x cpus cannot fit. 0 disables the check.
+    // num_workers x cpus cannot fit. 0 disables the check. The loop needs it: when --cluster-cpus is not
+    // given, curator-ray-api fills it from the dashboard before the run.
     double cluster_cpus = 0.0;
     // Longest the driver waits with work in flight and no batch finishing. A batch whose actor died
     // never resolves, so without this the run would wait forever (--stall-timeout-s).
