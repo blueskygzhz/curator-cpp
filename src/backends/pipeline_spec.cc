@@ -78,6 +78,19 @@ PipelineBody parse_body(const std::string& json) {
 
 }  // namespace
 
+ExecutionMode execution_mode_from_name(const std::string& name) {
+    if (name == "streaming") {
+        return ExecutionMode::kStreaming;
+    }
+    if (name == "batch") {
+        return ExecutionMode::kBatch;
+    }
+    if (name == "serving") {
+        return ExecutionMode::kServing;
+    }
+    throw std::invalid_argument("execution_mode must be 'streaming', 'batch' or 'serving', got '" + name + "'");
+}
+
 PipelineOptions read_pipeline_options(const JsonMap& config) {
     // XennaExecutor._get_pipeline_config: a present key wins, an absent one keeps the default, and
     // an unknown key is ignored (the upstream config is a plain dict).
@@ -86,15 +99,7 @@ PipelineOptions read_pipeline_options(const JsonMap& config) {
     PipelineOptions options;
     const std::string mode = value_of("execution_mode");
     if (detail::fragment_is_string(mode)) {
-        const std::string decoded = decode_json_string(mode);
-        if (decoded == "streaming") {
-            options.execution_mode = ExecutionMode::kStreaming;
-        } else if (decoded == "batch") {
-            options.execution_mode = ExecutionMode::kBatch;
-        } else {
-            throw std::invalid_argument("execution_mode must be 'streaming' or 'batch', got '" +
-                                        decoded + "'");
-        }
+        options.execution_mode = execution_mode_from_name(decode_json_string(mode));
     } else if (!detail::fragment_is_null(mode)) {
         throw std::invalid_argument("pipeline config 'execution_mode' must be a string");
     }

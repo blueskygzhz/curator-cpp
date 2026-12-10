@@ -50,7 +50,8 @@ if(TARGET curator)
     target_link_libraries(curator-ray-worker PRIVATE curator)
     target_link_libraries(curator-ray-exec PRIVATE curator)
     target_sources(curator-ray-api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../backends/ray.cc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/directory_queue.cc")
 else()
     # Standalone: compile the backends sources next to the driver. The Ray worker
     # rebuilds stages by name, so it needs the stage registry and every stage
@@ -122,6 +123,7 @@ else()
         "${CURATOR_ROOT}/src/backends/partition.cc"
         "${CURATOR_ROOT}/src/backends/ray.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/directory_queue.cc"
         ${CURATOR_RAY_LOOP_SOURCES})
 endif()
 

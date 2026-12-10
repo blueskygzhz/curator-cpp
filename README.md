@@ -155,6 +155,43 @@ ray start --head --port 6379
     --input-dir /data/in --output-dir /data/out --pipeline pipeline-gpu.json
 ```
 
+### serving 模式（目录即队列）
+
+上游 cosmos-xenna 的 SERVING 模式（`ExecutionMode.SERVING`，`streaming.py` 第 697-709、723-727、799-801 行）
+从进程内的 `ServingQueues`（`specs.py` 第 463-469 行）取输入、把结果放进 sink。`multiprocessing.Queue` 是
+Python 进程内对象，C++ 驱动无法等价复刻，因此驱动用**两个目录**代替这两个队列：
+
+| 上游 | 驱动 |
+| --- | --- |
+| `source.get(block=False)`（空则跳过） | 输入目录中的 `*.jsonl` 文件，按文件名顺序；处理中再次列目录，后到的文件由后续轮次取走 |
+| `source` 收到 `None`（终止信号） | 输入目录中的 `STOP` 文件 |
+| `sink.put(ray.get(ref), block=True)` | 输出目录中同名的 `*.jsonl` 文件（每个输入一个），先写临时文件再改名 |
+
+启用方式（二选一，同一个键）：`--execution-mode serving`，或执行器配置里的 `"execution_mode": "serving"`。
+（`batch` / `streaming` 也用同一个键。）serving 只在默认 loop 执行器上运行；`--executor pools` 和
+`--files-per-partition` / `--blocksize` 不适用。
+
+```sh
+./build-rayapi/curator-ray-api --ray-address <head>:6379 --execution-mode serving \
+    --input-dir /data/queue --output-dir /data/results --pipeline pipeline.json
+# 生产方（另一个进程）：每个输入先写成非 .jsonl 的临时名，完成后改名为 *.jsonl；全部完成后再写 STOP
+```
+
+与上游的语义差异（有意的，由"目录即队列"带来）：
+
+- **输入与结果的形态**：上游的队列传递 Python 对象（任务引用）；这里的输入是一个 JSONL 文件，结果是
+  一个 JSONL 文件。一个输入文件是一次 `process_data` 调用（每阶段一次，不按 `batch_size` 切分）。
+- **没有结果的输入**：所有记录都被丢弃的输入不产生结果文件（上游的 sink 也收不到它）。
+- **STOP 的时机**：上游收到 `None` 立即结束循环，不等待已取走的输入。驱动保留这一点，但不会丢弃已取走的输入：
+  STOP 只有在循环静止（输入队列、阶段队列、池都为空，即已取走的输入全部处理完）之后才生效。这是对上游的
+  补充，代价是 STOP 之后的结束要等在途输入完成。
+- **顺序与可见性**：上游的 sink 按完成顺序写入；这里每个输入一个结果文件，按输入文件名排序后拼接，
+  与对全部输入一次性运行 CLI 的结果逐字节一致（集群验证见 `tools/acceptance/check.py` 的 `cluster.serving`）。
+  生产方必须用改名完成输入（文件可能正在写入时已被列出），并在需要结果时等待对应的输出文件。
+- **并发与背压**：上游的 `block=True` 放入 sink 会阻塞循环；这里是文件写入，不做背压。输入目录不会被删除或
+  移动，每个文件在一次运行中只投放一次。
+- **无限运行**：SERVING 没有输入耗尽的结束条件；没有 STOP 时驱动一直运行，直到被外部停止。
+
 ## 功能覆盖
 
 ### 过滤器（对齐上游 28/35 个 `DocumentFilter`）

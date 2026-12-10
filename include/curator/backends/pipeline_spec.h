@@ -53,7 +53,9 @@ PipelineDescription read_pipeline_description(const std::string& path);
 
 // XennaExecutor._default_pipeline_config() as the driver applies it: upstream reads these keys
 // from the executor config and hands them to cosmos_xenna's PipelineConfig.
-enum class ExecutionMode { kStreaming = 0, kBatch = 1 };
+// kServing: upstream ExecutionMode.SERVING (specs.py line 60). The loop runs until its source gives the stop item, and
+// its inputs and results pass through the driver's queues (see RayExecutor::run_serving).
+enum class ExecutionMode { kStreaming = 0, kBatch = 1, kServing = 2 };
 
 struct PipelineOptions {
     ExecutionMode execution_mode = ExecutionMode::kStreaming;
@@ -63,10 +65,14 @@ struct PipelineOptions {
     double autoscale_interval_s = 180.0;
 };
 
+// The names of the execution modes, as the executor config's "execution_mode" key and the --execution-mode flag spell
+// them: "streaming", "batch", "serving". Throws std::invalid_argument for any other name.
+ExecutionMode execution_mode_from_name(const std::string& name);
+
 // XennaExecutor._get_pipeline_config() over a driver config object: present keys override the
 // defaults, absent keys fall back to them, unknown keys are ignored (the upstream config is a
 // plain dict). Throws std::invalid_argument for a present key with the wrong type, and for an
-// execution_mode other than "streaming"/"batch".
+// execution_mode other than "streaming"/"batch"/"serving".
 PipelineOptions read_pipeline_options(const JsonMap& config);
 
 // One stage ready for execution: the spec plus everything the executor needs to size the actor

@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build2"
@@ -130,6 +131,10 @@ GATES.append({"name": "fixture.batch", "description": "batch run_pipeline fixtur
 GATES.append({"name": "fixture.stages", "description": "AddId/JsonlReader/Filter upstream fixture reproduces byte-for-byte",
               "fn": fixture_gate("fixture.stages", "tools/fixtures/cosmos_stages/gen_fixture.py",
                                  "tests/fixtures/cosmos_stages_fixture.txt", to_stdout=True), "optional": None})
+
+GATES.append({"name": "fixture.serving", "description": "upstream SERVING run_pipeline fixture (scripted source and sink) reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.serving", "tools/fixtures/cosmos_serving/gen_fixture.py",
+                                 "tests/fixtures/cosmos_serving_fixture.txt", to_stdout=True), "optional": None})
 
 
 @gate("actor_pool.pending", "5.3c: pending/node-setup state machine is ported (num_actors, add_actor_to_create)")
@@ -249,6 +254,101 @@ def gpu_loop():
 @gate("cluster.wide", "Ray two-stage pipeline with 15+15 workers matches the CLI reference", optional="cluster")
 def cluster_wide():
     return cluster_compare("wide")
+
+
+@gate("cluster.serving", "serving directory queue: two input batches (the second after the first completes) give the CLI bytes",
+      optional="cluster")
+def cluster_serving():
+    host = os.environ.get("CURATOR_CLUSTER")
+    if not host:
+        return "FAIL", "set --cluster HOST:PORT"
+    return serving_compare(host)
+
+
+def _deliver(directory, files):
+    """Writes each input under a temporary name and renames it into place, as a producer must (directory_queue.h)."""
+    for name, rows in files.items():
+        temporary = directory / ("." + name + ".part")
+        temporary.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        os.replace(temporary, directory / name)
+
+
+def _wait_for(paths, proc, timeout_s):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if all(p.exists() for p in paths):
+            return True
+        if proc.poll() is not None:
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def serving_compare(host, timeout_s=900):
+    env = dict(os.environ, RAY_AUTH_MODE="token",
+               RAY_AUTH_TOKEN=pathlib.Path.home().joinpath(".ray/auth_token").read_text().strip())
+    work = pathlib.Path(tempfile.mkdtemp())
+    queue = work / "queue"
+    results = work / "results"
+    queue.mkdir()
+
+    def rows(start, count):
+        return [{"id": i, "text": f"see https://example.com/p{i} for item {i}, it's fine\nnext line {i}"}
+                for i in range(start, start + count)]
+
+    first = {"a-000.jsonl": rows(0, 60), "a-001.jsonl": rows(60, 60)}
+    second = {"b-000.jsonl": rows(120, 60)}
+    pipeline = {"stages": [{"name": "urls", "class": "Modify", "config": {"modifiers": [
+        {"name": "url-remover"}, {"name": "newline-normalizer"}]}}],
+        "output": {"fields": ["id", "text"]}}
+    pfile = work / "pipe.json"
+    pfile.write_text(json.dumps(pipeline))
+    log_path = work / "driver.log"
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen([str(RAYAPI / "curator-ray-api"), "--ray-address", host, "--dashboard", DASHBOARD,
+                                 "--execution-mode", "serving", "--input-dir", str(queue),
+                                 "--output-dir", str(results), "--pipeline", str(pfile)],
+                                env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            _deliver(queue, first)
+            if not _wait_for([results / n for n in first], proc, timeout_s):
+                proc.kill()
+                return "FAIL", "first batch did not finish: " + log_path.read_text()[-200:]
+            _deliver(queue, second)  # the second batch arrives after the first one has been answered
+            if not _wait_for([results / n for n in second], proc, timeout_s):
+                proc.kill()
+                return "FAIL", "second batch did not finish: " + log_path.read_text()[-200:]
+            (queue / "STOP").write_text("")  # the termination item: the run ends after it
+            try:
+                code = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                return "FAIL", "the serving run did not end after STOP"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    if code:
+        return "FAIL", "curator-ray-api exit %d: %s" % (code, log_path.read_text()[-200:])
+    inputs = {**first, **second}
+    names = sorted(inputs)
+    if sorted(p.name for p in results.glob("*.jsonl")) != names:
+        return "FAIL", "result files are not one per input"
+    if any(results.glob(".*")):
+        return "FAIL", "temporary result files were left behind"
+    ray_bytes = b"".join((results / n).read_bytes() for n in names)
+    if not ray_bytes:
+        return "FAIL", "no records were written"  # an empty match would pass the comparison below
+    all_inputs = work / "all.jsonl"
+    all_inputs.write_bytes(b"".join((queue / n).read_bytes() for n in names))
+    cli = subprocess.run([str(BUILD / "curator-cpp"), "modify", "--modifier", "url-remover", "--modifier",
+                          "newline-normalizer", "--input", str(all_inputs), "--output-field", "id",
+                          "--output-field", "text"], capture_output=True)
+    if cli.returncode:
+        return "FAIL", "CLI reference failed: %s" % cli.stderr.decode(errors="replace")[-200:]
+    if ray_bytes != cli.stdout:
+        return "FAIL", "result bytes differ from the CLI (%d vs %d bytes)" % (len(ray_bytes), len(cli.stdout))
+    return "PASS", "exit 0; %d inputs in 2 batches, %d bytes identical to the CLI over all inputs" % (
+        len(names), len(ray_bytes))
 
 
 @gate("cluster.stages", "Ray pipeline JsonlReader -> AddId -> Filter matches the CLI stage chain byte for byte",

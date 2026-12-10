@@ -36,6 +36,23 @@ namespace curator {
 //     BATCH order. It is used only when selected explicitly.
 enum class RayExecutionPath { kStreamingLoop, kStageActorPools };
 
+// The inputs and results of a SERVING run (execution_mode "serving"). Upstream's serving queues are in-process queues
+// (specs.py ServingQueues); here the driver supplies them, and the loop reaches them through this interface. The
+// driver's implementation is a directory queue (src/ray_api/directory_queue.h).
+enum class ServingInput { kEmpty, kItem, kStop };
+
+class ServingIo {
+public:
+    virtual ~ServingIo() {}
+    // source.get(block=False): kEmpty when no input is queued, kStop for the termination item (the run ends), and kItem
+    // with *text set to the input's JSONL text. The inputs are numbered 0, 1, ... in the order kItem is returned; the
+    // number is the index the result is handed back with.
+    virtual ServingInput next_input(std::string* text) = 0;
+    // sink.put(result) for input `index`: the last stage's output of that input, as JSONL text. Called once per input
+    // that produces records (an input whose records are all dropped has no result).
+    virtual void put_result(std::size_t index, const std::string& text) = 0;
+};
+
 struct RayExecutorOptions {
     // Scheduler of run_pipeline (see RayExecutionPath).
     RayExecutionPath execution_path = RayExecutionPath::kStreamingLoop;
@@ -73,8 +90,12 @@ struct RayExecutorOptions {
     // XennaExecutor config keys (see read_pipeline_options). Absent in the merged executor config
     // means the upstream defaults; when an executor config is supplied, its keys are read from it.
     // execution_mode selects the scheduler: STREAMING (default) lets stages overlap, BATCH (Xenna's
-    // batch mode) starts a stage only after the previous one has finished.
+    // batch mode) starts a stage only after the previous one has finished, SERVING runs until the
+    // source stops (run_serving; the loop executor only).
     PipelineOptions pipeline;
+    // --execution-mode: "streaming", "batch" or "serving", applied over the executor config's execution_mode when not
+    // empty. Empty keeps the config's value.
+    std::string execution_mode;
     // True when the merged executor config carried at least one pipeline key, so `pipeline` holds
     // config values rather than the defaults.
     bool has_pipeline_config = false;
@@ -112,6 +133,17 @@ public:
                                           const std::vector<std::string>& batches,
                                           std::vector<StageRunStats>* stats = nullptr);
 
+    // Runs the pipeline in SERVING mode (execution_mode "serving", loop executor only). The loop polls io for inputs
+    // as they arrive (upstream streaming.py lines 697-709), hands each finished input's result back to io (lines
+    // 723-727), and ends when io gives the stop item (lines 703-705), once the loop is quiescent (see ServingIoSource in
+    // backends/ray.cc); a SERVING run never ends because its input ran out. Each input is one call per stage (no chunking), so an input is one result. Throws std::invalid_argument
+    // when the mode is not serving, when the executor is not the loop, or when a stage is a barrier.
+    void run_serving(const std::vector<StagePlan>& plans, ServingIo& io,
+                     std::vector<StageRunStats>* stats = nullptr);
+
+    // True when the resolved execution mode is serving (the driver picks run_serving over run_pipeline with it).
+    bool serving_mode() const { return pipeline_.execution_mode == ExecutionMode::kServing; }
+
     // Merged actor environment (config env_vars + --env-vars), exposed for testing/diagnostics.
     const std::vector<std::pair<std::string, std::string>>& env() const { return env_; }
 
@@ -120,10 +152,11 @@ private:
     // supplied them).
     const PipelineOptions& pipeline_options() const { return pipeline_; }
 
-    // The kStreamingLoop path of run_pipeline (see RayExecutionPath). Same inputs and outputs.
+    // The kStreamingLoop path of run_pipeline (see RayExecutionPath). Same inputs and outputs. With a serving io, the
+    // batches are ignored and the inputs come from io (run_serving).
     std::vector<std::string> run_pipeline_loop(const std::vector<StagePlan>& plans,
                                                const std::vector<std::string>& batches,
-                                               std::vector<StageRunStats>* stats);
+                                               std::vector<StageRunStats>* stats, ServingIo* serving);
 
     RayExecutorOptions options_;
     PipelineOptions pipeline_;

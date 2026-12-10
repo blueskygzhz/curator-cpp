@@ -204,6 +204,10 @@ RayExecutor::RayExecutor(const RayExecutorOptions& options)
     }
     env_ = merge_task_env(base_ptr, override_ptr, options_.env_vars, &options_.pipeline,
                           &options_.has_pipeline_config);
+    if (!options_.execution_mode.empty()) {
+        // --execution-mode wins over the executor config's execution_mode (same key, same names).
+        options_.pipeline.execution_mode = execution_mode_from_name(options_.execution_mode);
+    }
     pipeline_ = options_.pipeline;
 }
 
@@ -363,8 +367,12 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     if (!initialized_) {
         throw std::logic_error("RayExecutor::run_pipeline called before init()");
     }
+    if (pipeline_.execution_mode == ExecutionMode::kServing) {
+        // Upstream's SERVING run takes its inputs from the serving queues, which a batch list does not provide.
+        throw std::invalid_argument("execution_mode serving takes its inputs from a serving queue: use run_serving");
+    }
     if (options_.execution_path == RayExecutionPath::kStreamingLoop) {
-        return run_pipeline_loop(plans, batches, stats);
+        return run_pipeline_loop(plans, batches, stats, nullptr);
     }
     // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
@@ -827,27 +835,122 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     return final_outputs;
 }
 
+namespace {
+
+namespace serving_streaming = cosmos_xenna::pipelines::streaming;
+
+// The loop's source (ServingQueues.source) over the executor's ServingIo. An input is put into the runtime as a sample
+// keyed by its number, and the loop gets the sample's handle as the task the source returned (streaming.py line 701).
+//
+// The stop item. Upstream ends the loop as soon as it polls a None task (lines 703-705), and does not wait for the
+// inputs it has taken. A producer that puts STOP in the same listing as an input would therefore lose that input. So
+// the adapter takes the stop item from io when it is polled, but reports it to the loop only once the loop is
+// quiescent: the round hook saw every queue and pool empty, so nothing taken from io is still in flight. Until then the
+// poll reports an empty source, and the loop keeps running.
+class ServingIoSource : public serving_streaming::ServingSource {
+public:
+    ServingIoSource(ServingIo& io, RayActorRuntime& runtime, const bool& quiescent)
+        : io_(io), runtime_(runtime), quiescent_(quiescent), next_index_(0), stop_taken_(false) {}
+
+    serving_streaming::ServingGet try_get(serving_streaming::ObjectHandle* item) override {
+        if (!stop_taken_) {
+            std::string text;
+            const ServingInput input = io_.next_input(&text);
+            if (input == ServingInput::kEmpty) {
+                return serving_streaming::ServingGet::kEmpty;
+            }
+            if (input == ServingInput::kItem) {
+                *item = runtime_.put_sample(std::vector<std::size_t>(1, next_index_), std::move(text));
+                ++next_index_;
+                return serving_streaming::ServingGet::kItem;
+            }
+            stop_taken_ = true;
+        }
+        return quiescent_ ? serving_streaming::ServingGet::kStop : serving_streaming::ServingGet::kEmpty;
+    }
+
+private:
+    ServingIo& io_;
+    RayActorRuntime& runtime_;
+    const bool& quiescent_;
+    std::size_t next_index_;
+    bool stop_taken_;
+};
+
+// The loop's sink (ServingQueues.sink) over the executor's ServingIo. The loop hands over the reference of a result;
+// the text is read from the runtime. RayActorRuntime keys output chunk j of sample k as k + {j}, and a serving input is
+// one chunk per stage, so the key of a result of an n-stage pipeline is {input index, 0, ..., 0} with n zeros.
+class ServingIoSink : public serving_streaming::ServingSink {
+public:
+    ServingIoSink(ServingIo& io, RayActorRuntime& runtime, std::size_t stages)
+        : io_(io), runtime_(runtime), stages_(stages) {}
+
+    void put(serving_streaming::ObjectHandle data_ref) override {
+        const std::vector<std::size_t>& key = runtime_.sample_key(data_ref);
+        bool whole = key.size() == stages_ + 1;
+        for (std::size_t i = 1; whole && i < key.size(); ++i) {
+            whole = key[i] == 0;
+        }
+        if (!whole) {
+            throw std::logic_error("serving result is not the output of a whole-input call");
+        }
+        io_.put_result(key[0], runtime_.sample_text(data_ref));
+    }
+
+private:
+    ServingIo& io_;
+    RayActorRuntime& runtime_;
+    std::size_t stages_;
+};
+
+}  // namespace
+
+void RayExecutor::run_serving(const std::vector<StagePlan>& plans, ServingIo& io, std::vector<StageRunStats>* stats) {
+    if (plans.empty()) {
+        throw std::invalid_argument("pipeline has no stages");
+    }
+    if (!initialized_) {
+        throw std::logic_error("RayExecutor::run_serving called before init()");
+    }
+    if (pipeline_.execution_mode != ExecutionMode::kServing) {
+        throw std::invalid_argument("run_serving needs execution_mode serving (got another mode)");
+    }
+    if (options_.execution_path != RayExecutionPath::kStreamingLoop) {
+        throw std::invalid_argument("execution_mode serving runs on the loop executor; --executor pools cannot serve");
+    }
+    run_pipeline_loop(plans, std::vector<std::string>(), stats, &io);
+}
+
 // The kStreamingLoop path. The ported cosmos-xenna run_pipeline schedules one pool per stage: the STREAMING loop
-// (streaming_loop.h) when execution_mode is streaming, the BATCH loop (batch.h) when it is batch. Each stage is a pool
-// with a fixed num_workers, one actor per worker; the autoscaler sizes the pools (STREAMING only), and RayActorRuntime
-// makes the Ray calls. The pool's tasks are single samples and each sample is cut into batch_size chunks inside
-// process_data, the same cut the actor-pool path makes. Outputs are ordered by their input key, so the result is in
-// input order whatever order the loop finishes them in.
+// (streaming_loop.h) when execution_mode is streaming, the BATCH loop (batch.h) when it is batch, and the SERVING loop
+// (streaming_loop.h, serving queues) when it is serving. Each stage is a pool
+// with a fixed num_workers, one actor per worker; the autoscaler sizes the pools (STREAMING and SERVING), and
+// RayActorRuntime makes the Ray calls. The pool's tasks are single samples and each sample is cut into batch_size chunks
+// inside process_data, the same cut the actor-pool path makes; a SERVING input is not cut (one call per stage). Outputs
+// are ordered by their input key, so the result is in input order whatever order the loop finishes them in.
 std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StagePlan>& plans,
                                                         const std::vector<std::string>& batches,
-                                                        std::vector<StageRunStats>* stats) {
+                                                        std::vector<StageRunStats>* stats, ServingIo* serving_io) {
     namespace streaming = cosmos_xenna::pipelines::streaming;
     namespace batch = cosmos_xenna::pipelines::batch;
     namespace private_ = cosmos_xenna::pipelines::private_;
     namespace scheduling = cosmos_xenna::scheduling;
-    const bool batch_mode = pipeline_.execution_mode == ExecutionMode::kBatch;
+    const bool serving = serving_io != nullptr;
+    const bool batch_mode = !serving && pipeline_.execution_mode == ExecutionMode::kBatch;
+    if (serving && pipeline_.execution_mode != ExecutionMode::kServing) {
+        throw std::logic_error("run_pipeline_loop: a serving io needs execution_mode serving");
+    }
     if (options_.verbose) {
-        std::cerr << "curator-ray-api: loop execution mode " << (batch_mode ? "BATCH" : "STREAMING") << "\n";
+        std::cerr << "curator-ray-api: loop execution mode " << (serving ? "SERVING" : batch_mode ? "BATCH" : "STREAMING")
+                  << "\n";
     }
     for (const StagePlan& plan : plans) {
         if (plan.resources.gpus > 0) {
             throw std::invalid_argument(plan.name + " requests GPUs: GPU 阶段暂未在 loop 中实现，使用 --executor pools "
                                                     "显式选择旧路径");
+        }
+        if (serving && plan.barrier) {
+            throw std::invalid_argument(plan.name + " is a barrier stage: a serving run has no whole input to merge");
         }
     }
     if (options_.cluster_cpus <= 0) {
@@ -858,7 +961,9 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
 
     // The scheduler's config (the upstream PipelineConfig fields the loop reads).
     private_::PipelineConfig config;
-    config.execution_mode = batch_mode ? private_::ExecutionMode::kBatch : private_::ExecutionMode::kStreaming;
+    config.execution_mode = serving   ? private_::ExecutionMode::kServing
+                            : batch_mode ? private_::ExecutionMode::kBatch
+                                         : private_::ExecutionMode::kStreaming;
     config.ignore_failures = pipeline_.ignore_failures;
     config.return_last_stage_outputs = true;
     config.cpu_allocation_percentage = pipeline_.cpu_allocation_percentage;
@@ -917,7 +1022,9 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         actor.gpus = 0.0;
         actor.has_runtime_env = actor_runtime_env(env_, plan.runtime_env_json, &actor.runtime_env);
         actor.max_concurrency = slots;
-        actor.batch_size = plan.batch_size;
+        // A serving input is one call per stage: the input is not cut into batch_size chunks, so its result is one
+        // sample (see ServingIoSink).
+        actor.batch_size = serving ? std::numeric_limits<long long>::max() : plan.batch_size;
         actor.barrier = plan.barrier;
         actor.ignore_failures = stage_ignore_failures(plan, pipeline_);
         actor_specs.push_back(actor);
@@ -945,7 +1052,30 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         loop.input_data.push_back(runtime.put_sample(std::vector<std::size_t>(1, i), batches[i]));
     }
     streaming::PipelineResult result;
-    if (batch_mode) {
+    if (serving) {
+        // The serving queues (upstream PipelineSpec.serving_queues, specs.py 463-469): the driver's inputs and results.
+        // The round hook records whether the loop is quiescent (see ServingIoSource): nothing queued, nothing in a pool.
+        bool quiescent = false;
+        ServingIoSource source(*serving_io, runtime, quiescent);
+        ServingIoSink sink(*serving_io, runtime, plans.size());
+        streaming::ServingQueues queues;
+        queues.source = &source;
+        queues.sink = &sink;
+        loop.serving_queues = &queues;
+        streaming::LoopHooks hooks;
+        hooks.on_round_end = [&quiescent](const streaming::RoundView& view) {
+            bool idle = view.input_queue.size() == 0;
+            for (const streaming::Queue& queue : view.queues) {
+                idle = idle && queue.size() == 0;
+            }
+            for (const cosmos_xenna::ray_utils::ActorPool* pool : view.pools) {
+                idle = idle && !pool->has_work_or_completed();
+            }
+            quiescent = idle;
+        };
+        streaming::PyRandom rng;
+        result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng, hooks);
+    } else if (batch_mode) {
         batch::BatchPipelineSpec batch_spec;
         batch_spec.pipeline = loop.pipeline;
         batch_spec.input_data = loop.input_data;

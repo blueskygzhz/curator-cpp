@@ -27,8 +27,13 @@
 // when asked for explicitly. The loop sizes its pools from the cluster's CPUs: when --cluster-cpus is not
 // given they are read from the dashboard (--dashboard URL, default http://<host of --ray-address>:8265).
 // The loop does not place GPU stages yet; they are rejected (exit 2), and --executor pools runs them.
+//
+// Serving (--execution-mode serving, or "execution_mode": "serving" in the executor config): the input directory is a
+// queue (inputs are *.jsonl files, STOP is the end) and the output directory receives one result file per input. See
+// directory_queue.h and README.md, "serving 模式（目录即队列）".
 
 #include "cluster_cpus.h"
+#include "directory_queue.h"
 
 #include "curator/backends/partition.h"
 #include "curator/backends/pipeline_spec.h"
@@ -118,6 +123,15 @@ std::string directory_of(const std::string& path) {
     return slash == std::string::npos ? "." : path.substr(0, slash);
 }
 
+// The directory of this driver binary: the Ray workers find libcurator-ray-worker.so there (code_search_path).
+std::string code_search_path() {
+    char self[4096];
+    if (readlink("/proc/self/exe", self, sizeof self) > 0) {
+        return directory_of(self);
+    }
+    return ".";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -143,6 +157,7 @@ int main(int argc, char** argv) {
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
             else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
             else if (arg == "--executor") executor = value("--executor");
+            else if (arg == "--execution-mode") options.execution_mode = value("--execution-mode");
             else if (arg == "--worker-cpus") worker_cpus = value("--worker-cpus");
             else if (arg == "--ray-address") options.address = value("--ray-address");
             else if (arg == "--dashboard") dashboard = value("--dashboard");
@@ -159,7 +174,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
-                "[--executor loop|pools] [--worker-cpus N] "
+                "[--executor loop|pools] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
                 "[--ray-address HOST:PORT] [--dashboard URL] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -237,6 +252,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        // The executor merges the executor configs here, once; its resolved execution mode picks the way the inputs are
+        // read: a whole input directory (batch, streaming) or the directory queue (serving).
+        curator::RayExecutor ray_executor(options);
+        if (ray_executor.serving_mode()) {
+            // Serving: the inputs arrive while the run is going, so the input directory is not read up front, and an
+            // input is a file, not a partition (the partition flags do not apply).
+            if (!files_per_partition.empty() || !blocksize.empty()) {
+                throw std::invalid_argument("execution_mode serving takes one input per file: --files-per-partition "
+                                            "and --blocksize do not apply");
+            }
+            // The directory queue is the serving input and output (see directory_queue.h).
+            curator::DirectoryQueue queue(input_dir, output_dir, description.output);
+            std::cerr << "curator-ray-api: serving from " << input_dir << " to " << output_dir << ", " << plans.size()
+                      << " stages (the run ends when the STOP file is taken)\n";
+            ray_executor.init(code_search_path());
+            std::vector<curator::StageRunStats> stats;
+            ray_executor.run_serving(plans, queue, &stats);
+            std::cout << "curator-ray-api: serving: " << queue.inputs() << " inputs, " << queue.results()
+                      << " results -> " << output_dir << "\n";
+            return 0;
+        }
+
         const auto files = list_files(input_dir, ".jsonl");
         if (files.empty()) {
             throw std::invalid_argument("no .jsonl input files under " + input_dir);
@@ -283,17 +320,11 @@ int main(int argc, char** argv) {
 
         // The workers load StageActor from libcurator-ray-worker.so, which lives next to this
         // driver binary.
-        char self[4096];
-        std::string search_path = ".";
-        if (readlink("/proc/self/exe", self, sizeof self) > 0) {
-            search_path = directory_of(self);
-        }
-        curator::RayExecutor executor(options);
-        executor.init(search_path);
+        ray_executor.init(code_search_path());
 
         std::vector<curator::StageRunStats> stats;
         const std::vector<std::string> outputs =
-            executor.run_pipeline(plans, batches, &stats);
+            ray_executor.run_pipeline(plans, batches, &stats);
         batches.clear();
 
         // The final stage's batches, concatenated in order. The output column list is the union of
