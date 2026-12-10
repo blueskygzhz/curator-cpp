@@ -29,15 +29,18 @@ namespace {
 
 using curator::cosmos_xenna::pipelines::streaming::NodeId;
 using curator::cosmos_xenna::pipelines::streaming::ObjectHandle;
+using curator::cosmos_xenna::ray_utils::ActorHandle;
 using curator::cosmos_xenna::ray_utils::ActorPool;
 using curator::cosmos_xenna::ray_utils::ActorRuntime;
 using curator::cosmos_xenna::ray_utils::ActorSpec;
 using curator::cosmos_xenna::ray_utils::Clock;
+using curator::cosmos_xenna::ray_utils::PendingActor;
 using curator::cosmos_xenna::ray_utils::PoolParams;
 using curator::cosmos_xenna::ray_utils::Task;
 using curator::cosmos_xenna::ray_utils::TaskResult;
 using curator::cosmos_xenna::ray_utils::TaskResultMetadata;
 using curator::cosmos_xenna::ray_utils::WorkerGroupSpec;
+using curator::cosmos_xenna::ray_utils::is_significant_job_failure;
 
 constexpr std::size_t kMinSteps = 150;
 
@@ -164,19 +167,70 @@ std::string format_state(const ActorPool& pool, double clock) {
         actors += actor.worker_id() + "@" + actor.spec().node + ":" + (actor.spec().is_primary ? "1" : "0") + ":" +
                   slots + ":" + idle;
     }
-    char head[320];
-    std::snprintf(head, sizeof head, "t=%lld q=[%s] done=[%s] null=%lld comp=%lld dyn=%lld meta=%lld ",
-                  static_cast<long long>(clock * 1000.0 + 0.5), queued.c_str(), done.c_str(),
-                  static_cast<long long>(pool.num_null_tasks()),
-                  static_cast<long long>(pool.num_completed_tasks()),
-                  static_cast<long long>(pool.num_dynamically_spawned_tasks()),
-                  static_cast<long long>(pool.task_result_metadatas().size()));
-    std::string out = head;
+    // The pending state (fixture fields pend, actors, tried, failed, nodes, pn, wn, pa, tc, td).
+    std::string nodes;
+    for (const std::string& node : pool.nodes_with_completed_setups()) {
+        if (!nodes.empty()) {
+            nodes += ",";
+        }
+        nodes += node;
+    }
+    std::string pending_nodes;
+    for (const auto& entry : pool.pending_node_actors()) {
+        if (!pending_nodes.empty()) {
+            pending_nodes += ",";
+        }
+        pending_nodes += entry.first + ":" + entry.second.spec.worker_id;
+    }
+    std::string waiting;
+    for (const auto& entry : pool.actors_waiting_for_node_setup()) {
+        if (!waiting.empty()) {
+            waiting += ",";
+        }
+        std::string workers;
+        for (const PendingActor& actor : entry.second) {
+            if (!workers.empty()) {
+                workers += "|";
+            }
+            workers += actor.spec.worker_id;
+        }
+        waiting += entry.first + ":" + workers;
+    }
+    std::string pending_actors;
+    for (const PendingActor& actor : pool.pending_actors()) {
+        if (!pending_actors.empty()) {
+            pending_actors += ",";
+        }
+        pending_actors += actor.spec.worker_id + "@" + actor.spec.node;
+    }
+    std::string to_create;
+    for (const auto& spec : pool.worker_groups_to_create()) {
+        if (!to_create.empty()) {
+            to_create += ",";
+        }
+        to_create += spec.id;
+    }
+    std::string to_delete;
+    for (const std::string& id : pool.worker_groups_to_delete()) {
+        if (!to_delete.empty()) {
+            to_delete += ",";
+        }
+        to_delete += id;
+    }
+    std::string out = "t=" + std::to_string(static_cast<long long>(clock * 1000.0 + 0.5)) + " q=[" + queued +
+                      "] done=[" + done + "] null=" + std::to_string(pool.num_null_tasks()) +
+                      " comp=" + std::to_string(pool.num_completed_tasks()) +
+                      " dyn=" + std::to_string(pool.num_dynamically_spawned_tasks()) +
+                      " meta=" + std::to_string(pool.task_result_metadatas().size()) + " ";
     out += "slots=" + std::to_string(pool.slots_per_actor()) + " used=" + std::to_string(pool.num_used_slots()) +
            " empty=" + std::to_string(pool.num_empty_slots()) + " ready=" + std::to_string(pool.num_ready_actors()) +
            " running=" + std::to_string(pool.num_running_actors()) + " idle=" + std::to_string(pool.num_idle_actors()) +
            " free=" + (pool.has_free_slots() ? "1" : "0") + " work=" + (pool.has_work_or_completed() ? "1" : "0") +
-           " wg=[" + groups + "] r=[" + actors + "]";
+           " pend=" + std::to_string(pool.num_pending_actors()) + " actors=" + std::to_string(pool.num_actors()) +
+           " tried=" + std::to_string(pool.num_actors_tried_to_start()) +
+           " failed=" + std::to_string(pool.num_actors_failed_to_start()) + " nodes=[" + nodes + "] pn=[" +
+           pending_nodes + "] wn=[" + waiting + "] pa=[" + pending_actors + "] tc=[" + to_create + "] td=[" +
+           to_delete + "] wg=[" + groups + "] r=[" + actors + "]";
     return out;
 }
 
@@ -202,7 +256,44 @@ public:
         actors_.clear();
         starts_.clear();
         results_.clear();
+        setups_.clear();
+        worker_of_.clear();
+        node_refs_.clear();
+        setup_refs_.clear();
         next_handle_ = 100000;
+    }
+
+    // With auto setup (the default), every setup call is complete as soon as it is issued. The replay turns it
+    // off: the driver then completes each setup call explicitly (complete_setup).
+    void set_auto_setup(bool auto_setup) { auto_setup_ = auto_setup; }
+
+    // Setup calls (ActorRuntime::create_actor, setup_on_node, setup, get_setup).
+    ActorHandle create_actor(const std::string& worker_id, const std::string& node) override {
+        (void)node;
+        ++created;
+        const ActorHandle handle = ++next_handle_;
+        worker_of_[handle] = worker_id;
+        return handle;
+    }
+
+    ObjectHandle setup_on_node(ActorHandle actor) override {
+        ++node_setup_calls;
+        return new_setup_call(actor, true);
+    }
+
+    ObjectHandle setup(ActorHandle actor) override {
+        ++setup_calls;
+        return new_setup_call(actor, false);
+    }
+
+    void get_setup(ObjectHandle setup_ref) override {
+        std::map<ObjectHandle, SetupCall>::const_iterator it = setups_.find(setup_ref);
+        if (it == setups_.end() || !it->second.done) {
+            throw std::logic_error("get_setup on an unfinished reference");
+        }
+        if (it->second.failed) {
+            throw std::runtime_error("setup failed on " + it->second.worker_id);
+        }
     }
 
     ObjectHandle process_data(const std::string& worker_id, const std::vector<ObjectHandle>& data_refs) override {
@@ -234,7 +325,8 @@ public:
         std::vector<ObjectHandle> ready;
         for (ObjectHandle ref : object_refs) {
             std::map<ObjectHandle, Result>::const_iterator it = results_.find(ref);
-            if (it != results_.end() && it->second.done) {
+            std::map<ObjectHandle, SetupCall>::const_iterator setup = setups_.find(ref);
+            if ((it != results_.end() && it->second.done) || (setup != setups_.end() && setup->second.done)) {
                 ready.push_back(ref);
             }
         }
@@ -295,24 +387,102 @@ public:
     void set_faulty(const std::string& worker_id) { actors_[worker_id].faulty = true; }
     const std::vector<std::string>& kills() const { return kills_; }
 
+    // The Ray side completes the node setup call (node) or the actor setup call of a worker. failed makes
+    // ray.get raise. The call is the latest one the pool issued for that worker. A call's result is fixed by
+    // its first completion, as in Ray, so completing it again changes nothing.
+    void complete_setup(const std::string& worker_id, bool node, bool failed) {
+        const std::map<std::string, ObjectHandle>& refs = node ? node_refs_ : setup_refs_;
+        std::map<std::string, ObjectHandle>::const_iterator it = refs.find(worker_id);
+        if (it == refs.end()) {
+            throw std::runtime_error("no setup call of " + worker_id);
+        }
+        SetupCall& call = setups_[it->second];
+        if (!call.done) {
+            call.done = true;
+            call.failed = failed;
+        }
+    }
+
     long long dispatch_count = 0;
     long long cancelled = 0;
+    long long created = 0;
+    long long node_setup_calls = 0;
+    long long setup_calls = 0;
 
 private:
     struct ActorState {
         std::vector<QueueEntry> queue;
         bool faulty = false;
     };
+    struct SetupCall {
+        std::string worker_id;
+        bool done = false;
+        bool failed = false;
+    };
+    ObjectHandle new_setup_call(ActorHandle actor, bool node) {
+        const std::string worker_id = worker_of_.at(actor);
+        SetupCall call;
+        call.worker_id = worker_id;
+        call.done = auto_setup_;
+        const ObjectHandle ref = ++next_handle_;
+        setups_[ref] = call;
+        (node ? node_refs_ : setup_refs_)[worker_id] = ref;
+        return ref;
+    }
     std::map<std::string, ActorState> actors_;
     std::map<std::string, long long> starts_;
     std::map<ObjectHandle, Result> results_;
+    std::map<ObjectHandle, SetupCall> setups_;
+    std::map<ActorHandle, std::string> worker_of_;
+    std::map<std::string, ObjectHandle> node_refs_;
+    std::map<std::string, ObjectHandle> setup_refs_;
     std::vector<std::string> kills_;
     ObjectHandle next_handle_ = 100000;
+    bool auto_setup_ = true;
 };
 
 struct PoolHolder {
     std::unique_ptr<ActorPool> pool;
 };
+
+// A group request with one actor on node. The worker id is left empty: the pool names the actor.
+WorkerGroupSpec one_actor_request(const std::string& id, const std::string& node) {
+    WorkerGroupSpec spec;
+    spec.id = id;
+    spec.allocation_nodes.push_back(node);
+    ActorSpec actor;
+    actor.node = node;
+    actor.is_primary = true;
+    spec.actors.push_back(actor);
+    return spec;
+}
+
+// The driver side of one worker's setup (the fixture's setup and setupfail ops). The node setup call of the
+// worker completes first when the worker is the node's setup actor, and the pool checks it; then the actor setup
+// call completes when the worker is pending, and the pool moves it. node_fails / setup_fails make that call fail.
+void finish_setup(ActorPool& pool, FakeRuntime& runtime, const std::string& worker_id, bool node_fails,
+                  bool setup_fails) {
+    bool owns_node = false;
+    for (const auto& entry : pool.pending_node_actors()) {
+        if (entry.second.spec.worker_id == worker_id) {
+            owns_node = true;
+        }
+    }
+    if (owns_node) {
+        runtime.complete_setup(worker_id, true, node_fails);
+        pool.check_pending_node_setup_actors();
+    }
+    bool pending = false;
+    for (const PendingActor& actor : pool.pending_actors()) {
+        if (actor.spec.worker_id == worker_id) {
+            pending = true;
+        }
+    }
+    if (pending) {
+        runtime.complete_setup(worker_id, false, setup_fails);
+        pool.move_pending_actors_to_ready();
+    }
+}
 
 // Executes one operation (the part of a fixture line before " => ") against the pool and the fake
 // runtime, and returns "<result>" (None or an exception class name).
@@ -327,7 +497,15 @@ std::string execute(const std::string& op, PoolHolder& holder, FakeRuntime& runt
             params.enable_work_stealing = parse_int(tok.at(3)) != 0;
             params.max_tasks_to_poll_per_chunk = parse_int(tok.at(4));
             params.work_steal_idle_threshold_s = std::atof(tok.at(5).c_str());
+            // stage.Params: worker_max_lifetime_m, worker_restart_interval_m, max_setup_failure_percentage ('-' = None).
+            params.worker_max_lifetime_m = parse_int(tok.at(6));
+            params.worker_restart_interval_m = parse_int(tok.at(7));
+            if (tok.at(8) != "-") {
+                params.has_max_setup_failure_percentage = true;
+                params.max_setup_failure_percentage = std::atof(tok.at(8).c_str());
+            }
             runtime.clear();
+            runtime.set_auto_setup(false);
             clock = 0.0;
             holder.pool.reset(new ActorPool("pool", slots, batch, params, runtime, [&clock]() { return clock; }));
             return "None";
@@ -356,23 +534,28 @@ std::string execute(const std::string& op, PoolHolder& holder, FakeRuntime& runt
             return "None";
         }
         if (name == "create") {
-            WorkerGroupSpec spec;
-            spec.id = tok.at(1);
-            spec.allocation_nodes.push_back(tok.at(3));
-            ActorSpec actor;
-            actor.worker_id = tok.at(2);
-            actor.node = tok.at(3);
-            actor.is_primary = true;
-            spec.actors.push_back(actor);
-            // Upstream's add_actor_to_create + update: the update runs before the actor's setup calls
-            // complete, and the fixture's create then lets the node and actor setup calls complete.
-            pool.add_worker_group(spec);
+            // add_actor_to_create + update: the actor is created and pending. The worker id is named by the
+            // pool, so the spec leaves it empty.
+            pool.add_actor_to_create(one_actor_request(tok.at(1), tok.at(2)));
             pool.update();
-            pool.actor_setup_completed(tok.at(2));
+            return "None";
+        }
+        if (name == "request") {
+            pool.add_actor_to_create(one_actor_request(tok.at(1), tok.at(2)));
+            return "None";
+        }
+        if (name == "rmreq") {
+            pool.add_actor_to_delete(tok.at(1));
+            pool.update();
             return "None";
         }
         if (name == "setup") {
-            pool.actor_setup_completed(tok.at(1));
+            finish_setup(pool, runtime, tok.at(1), false, false);
+            return "None";
+        }
+        if (name == "setupfail") {
+            // setupfail <worker> node|setup: the named call fails.
+            finish_setup(pool, runtime, tok.at(1), tok.at(2) == "node", tok.at(2) == "setup");
             return "None";
         }
         if (name == "update") {
@@ -754,6 +937,260 @@ void run_completion_checks() {
     check(deleted.num_ready_actors() == 0, "deletion removes the ready actor");
 }
 
+// The pending and node-setup state machine (upstream lines 563-1231 and 1470-1494). The Ray side is the fake
+// runtime with manual setup calls, so each step of a setup is visible.
+void run_pending_checks() {
+    typedef curator::cosmos_xenna::ray_utils::WorkerGroupState State;
+    PoolParams params;
+    double clock = 0.0;
+
+    // add_actor_to_create queues; update applies the queue (lines 630-631, 1229-1231). The first actor on a
+    // node runs setup_on_node; a second actor on the same node waits for it (lines 735-740, 807-814).
+    FakeRuntime rt;
+    rt.set_auto_setup(false);
+    ActorPool pool("pend", 1, 1, params, rt, [&clock]() { return clock; });
+    pool.add_actor_to_create(one_actor_request("a", "n1"));
+    check(pool.num_actors() == 0 && pool.worker_groups_to_create().size() == 1,
+          "a queued creation is not an actor yet (lines 630-631)");
+    pool.update();
+    check(pool.worker_groups_to_create().empty(), "update applies the queued creation (lines 1229-1231)");
+    check(pool.num_pending_actors() == 1 && pool.num_actors() == 1 && pool.num_ready_actors() == 0,
+          "a created actor is pending until its setup completes (lines 562-582)");
+    check(pool.pending_node_actors().size() == 1 && pool.pending_node_actors()[0].first == "n1" &&
+              pool.pending_node_actors()[0].second.spec.worker_id == "pend-1",
+          "the first actor on a node is the node setup actor, named <pool>-<n> (lines 738-745, 816-824)");
+    check(rt.created == 1 && rt.node_setup_calls == 1 && rt.setup_calls == 0,
+          "only setup_on_node is issued for the node setup actor (line 819)");
+    pool.add_actor_to_create(one_actor_request("b", "n1"));
+    pool.update();
+    check(pool.num_pending_actors() == 2 && pool.actors_waiting_for_node_setup().size() == 1 &&
+              pool.actors_waiting_for_node_setup()[0].second.size() == 1 &&
+              pool.actors_waiting_for_node_setup()[0].second[0].spec.worker_id == "pend-2",
+          "an actor on a node whose setup is running waits for it (lines 735-737, 807-814)");
+    check(rt.node_setup_calls == 1 && rt.created == 2, "a waiting actor creates no setup call");
+
+    // Node setup succeeds: the node actor and the waiting actor both run setup (lines 921-959).
+    rt.complete_setup("pend-1", true, false);
+    pool.check_pending_node_setup_actors();
+    check(pool.pending_node_actors().empty() && pool.actors_waiting_for_node_setup().empty() &&
+              pool.pending_actors().size() == 2 && pool.pending_actors()[0].spec.worker_id == "pend-1" &&
+              pool.pending_actors()[1].spec.worker_id == "pend-2",
+          "node setup success moves the node actor, then the waiting actors, to pending (lines 931-937)");
+    check(pool.nodes_with_completed_setups().count("n1") == 1, "the node is recorded as set up (line 928)");
+    check(rt.setup_calls == 2, "each pending actor issues its setup call (line 829)");
+    rt.complete_setup("pend-1", false, false);
+    rt.complete_setup("pend-2", false, false);
+    pool.move_pending_actors_to_ready();
+    const ActorPool& cpool = pool;
+    check(pool.num_ready_actors() == 2 && pool.num_pending_actors() == 0,
+          "a successful setup makes the actor ready (lines 866-881)");
+    check(cpool.find_worker_group("a")->state() == State::kReady && cpool.find_worker_group("b")->state() == State::kReady,
+          "each group with all actors ready becomes READY (lines 883-896)");
+    check(pool.find_ready_actor("pend-1")->start_time() == clock, "a ready actor records its start time (line 872)");
+
+    // A node whose setup completed goes straight to pending setup (lines 732-734).
+    pool.add_actor_to_create(one_actor_request("c", "n1"));
+    pool.update();
+    check(rt.node_setup_calls == 1 && pool.pending_actors().size() == 1 && pool.pending_actors()[0].spec.worker_id == "pend-3",
+          "an actor on a node whose setup completed skips node setup (lines 732-734)");
+
+    // delete of a pending actor kills it (lines 1129-1138).
+    const WorkerGroupSpec deleted_c = pool.delete_worker_group("c");
+    check(deleted_c.id == "c" && deleted_c.actors.size() == 1 && deleted_c.actors[0].worker_id == "pend-3",
+          "delete_worker_group returns the deleted spec (line 1114)");
+    check(pool.pending_actors().empty() && rt.kills().back() == "pend-3",
+          "deleting a pending actor kills it (lines 1129-1138)");
+
+    // delete of the node setup actor: the first waiting actor runs node setup (lines 1157-1188).
+    pool.add_actor_to_create(one_actor_request("d", "n2"));
+    pool.update();
+    pool.add_actor_to_create(one_actor_request("e", "n2"));
+    pool.update();
+    check(pool.pending_node_actors().size() == 1 && pool.pending_node_actors()[0].second.spec.worker_id == "pend-4" &&
+              pool.actors_waiting_for_node_setup().size() == 1,
+          "the second actor on n2 waits behind the node setup actor pend-4");
+    pool.delete_worker_group("d");
+    check(pool.pending_node_actors().size() == 1 && pool.pending_node_actors()[0].first == "n2" &&
+              pool.pending_node_actors()[0].second.spec.worker_id == "pend-5",
+          "deleting the node setup actor promotes the first waiting actor (lines 1171-1185)");
+    check(pool.actors_waiting_for_node_setup().empty() && rt.node_setup_calls == 3 && rt.kills().back() == "pend-4",
+          "the promoted actor runs setup_on_node, its list entry is dropped, the node actor is killed (lines 1180-1183)");
+
+    // delete of a waiting actor removes it from its node's list (lines 1190-1216).
+    pool.add_actor_to_create(one_actor_request("f", "n2"));
+    pool.update();
+    check(pool.actors_waiting_for_node_setup().size() == 1, "a later actor on n2 waits behind pend-5");
+    pool.delete_worker_group("f");
+    check(pool.actors_waiting_for_node_setup().empty() && rt.kills().back() == "pend-6",
+          "deleting a waiting actor removes it and kills it (lines 1196-1214)");
+    pool.delete_worker_group("e");
+    check(pool.num_pending_actors() == 0 && rt.kills().back() == "pend-5",
+          "deleting the last pending node actor leaves no pending actors (lines 1171-1174)");
+
+    // A setup failure without max_setup_failure_percentage fails the pool and deletes the group (lines 843-849).
+    pool.add_actor_to_create(one_actor_request("g", "n3"));
+    pool.update();
+    rt.complete_setup("pend-7", true, false);
+    pool.check_pending_node_setup_actors();
+    rt.complete_setup("pend-7", false, true);
+    bool threw = false;
+    try {
+        pool.move_pending_actors_to_ready();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    } catch (const std::logic_error&) {
+        // Another error class (ValueError upstream): threw stays false and the check fails.
+    }
+    check(threw && cpool.find_worker_group("g") == nullptr && pool.num_actors_failed_to_start() == 1 &&
+              pool.num_actors() == 2 && pool.num_pending_actors() == 0,
+          "a setup failure without a percentage raises and deletes the group; a/b stay ready (lines 844-849)");
+
+    // A node setup failure deletes its group and leaves the waiting actors waiting (lines 939-959).
+    FakeRuntime rt_node;
+    rt_node.set_auto_setup(false);
+    ActorPool node_fail("nodefail", 1, 1, params, rt_node, [&clock]() { return clock; });
+    node_fail.add_actor_to_create(one_actor_request("x", "n7"));
+    node_fail.update();
+    node_fail.add_actor_to_create(one_actor_request("y", "n7"));
+    node_fail.update();
+    rt_node.complete_setup("nodefail-1", true, true);
+    threw = false;
+    try {
+        node_fail.check_pending_node_setup_actors();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    } catch (const std::logic_error&) {
+        // Another error class (ValueError upstream): threw stays false and the check fails.
+    }
+    const ActorPool& node_fail_view = node_fail;
+    check(threw && node_fail_view.find_worker_group("x") == nullptr && node_fail.actors_waiting_for_node_setup().size() == 1 &&
+              node_fail.actors_waiting_for_node_setup()[0].second[0].spec.worker_id == "nodefail-2" &&
+              node_fail.num_pending_actors() == 1,
+          "a node setup failure raises, deletes its group, and leaves the waiting actor (lines 939-959)");
+
+    // max_setup_failure_percentage: a single failure is tolerated (lines 851-865).
+    PoolParams tolerant = params;
+    tolerant.has_max_setup_failure_percentage = true;
+    tolerant.max_setup_failure_percentage = 50.0;
+    FakeRuntime rt_tol;
+    rt_tol.set_auto_setup(false);
+    ActorPool tol("tol", 1, 1, tolerant, rt_tol, [&clock]() { return clock; });
+    tol.add_actor_to_create(one_actor_request("h", "n1"));
+    tol.update();
+    rt_tol.complete_setup("tol-1", true, false);
+    tol.check_pending_node_setup_actors();
+    rt_tol.complete_setup("tol-1", false, true);
+    threw = false;
+    try {
+        tol.move_pending_actors_to_ready();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    } catch (const std::logic_error&) {
+        // Another error class (ValueError upstream): threw stays false and the check fails.
+    }
+    check(!threw && tol.num_actors_tried_to_start() == 1 && tol.num_actors_failed_to_start() == 1 &&
+              tol.num_actors() == 0,
+          "a failure below the significant rate only deletes its group (lines 862-865)");
+
+    // is_significant_job_failure (lines 242-289).
+    check(is_significant_job_failure(10, 5, 0.1), "5 of 10 failures at a 10% threshold is significant");
+    check(!is_significant_job_failure(10, 1, 0.1), "1 of 10 failures at a 10% threshold is not significant");
+    check(!is_significant_job_failure(1, 1, 0.5), "one failure out of one is not significant at 50%");
+    const long long bad[4][3] = {{0, 0, 0}, {5, 6, 0}, {5, 1, 0}, {5, 1, 1}};
+    int rejected = 0;
+    for (const auto& args : bad) {
+        try {
+            is_significant_job_failure(args[0], args[1], args[2] == 0 ? 0.0 : 1.0);
+        } catch (const std::invalid_argument&) {
+            ++rejected;
+        }
+    }
+    check(rejected == 4, "invalid arguments are rejected as ValueError (lines 274-281)");
+
+    // Queued creations run last queued first (lines 1229-1231); queued deletions too (lines 1218-1221).
+    FakeRuntime rt_lifo;
+    rt_lifo.set_auto_setup(false);
+    ActorPool lifo("lifo", 1, 1, params, rt_lifo, [&clock]() { return clock; });
+    lifo.add_actor_to_create(one_actor_request("first", "n1"));
+    lifo.add_actor_to_create(one_actor_request("second", "n2"));
+    lifo.update();
+    check(lifo.worker_groups().size() == 2 && lifo.worker_groups()[0].id() == "second" &&
+              lifo.worker_groups()[0].actors()[0].worker_id == "lifo-1" && lifo.worker_groups()[1].id() == "first" &&
+              lifo.worker_groups()[1].actors()[0].worker_id == "lifo-2",
+          "queued creations run last queued first, so the last queued group gets the first id (line 1230)");
+    lifo.add_actor_to_delete("first");
+    lifo.add_actor_to_delete("second");
+    lifo.update();
+    check(lifo.worker_groups().empty() && rt_lifo.kills().size() == 2 && rt_lifo.kills()[0] == "lifo-1" &&
+              rt_lifo.kills()[1] == "lifo-2",
+          "queued deletions run last queued first: group second (lifo-1) goes first (lines 1218-1221)");
+
+    // Lifetime restart (lines 981-1023). A ready actor older than worker_max_lifetime_m is replaced, with new ids.
+    PoolParams restart_params;
+    restart_params.worker_max_lifetime_m = 1;
+    restart_params.worker_restart_interval_m = 1;
+    double restart_clock = 0.0;
+    FakeRuntime rt_restart;  // auto setup: setups complete at once
+    ActorPool restart("restart", 1, 1, restart_params, rt_restart, [&restart_clock]() { return restart_clock; });
+    restart.add_actor_to_create(one_actor_request("r", "n5"));
+    restart.update();
+    restart.update();
+    check(restart.num_ready_actors() == 1 && restart.ready_actors()[0].worker_id() == "restart-1",
+          "the actor is ready after two updates with auto setup");
+    restart_clock = 61.0;
+    restart.update();
+    const ActorPool& restart_view = restart;
+    check(restart_view.find_worker_group("r") != nullptr && restart.num_ready_actors() == 0 &&
+              restart.pending_actors().size() == 1 && restart.pending_actors()[0].spec.worker_id == "restart-2",
+          "a long-running actor is deleted and its group is added again with a new id (lines 1019-1022)");
+    restart.update();
+    check(restart.num_ready_actors() == 1 && restart.ready_actors()[0].worker_id() == "restart-2" &&
+              restart.ready_actors()[0].start_time() == 61.0,
+          "the restarted actor becomes ready at the restart time, and is not restarted again (lines 872, 1019)");
+
+    // A task that has run for at least 60% of the lifetime protects its actor (lines 1007-1012).
+    restart_clock = 0.0;  // the pool reads the clock at construction (_last_actor_restart_time, line 497)
+    FakeRuntime rt_keep;
+    ActorPool keep("keep", 1, 1, restart_params, rt_keep, [&restart_clock]() { return restart_clock; });
+    keep.add_actor_to_create(one_actor_request("k", "n8"));
+    keep.update();
+    keep.update();
+    keep.add_task(make_task(9, "n8"));
+    keep.schedule_new_tasks();
+    restart_clock = 61.0;
+    keep.update();
+    const ActorPool& keep_view = keep;
+    check(keep_view.find_worker_group("k") != nullptr && keep.num_ready_actors() == 1 &&
+              keep.ready_actors()[0].worker_id() == "keep-1",
+          "an actor whose task has run for 60% of the lifetime is not restarted (lines 1010-1012)");
+
+    // A task that has just started does not protect its actor: the group restarts and the task is requeued
+    // at the head of the queue (lines 1019-1020, 1145-1152).
+    restart_clock = 0.0;
+    FakeRuntime rt_requeue;
+    ActorPool requeue("requeue", 1, 1, restart_params, rt_requeue, [&restart_clock]() { return restart_clock; });
+    requeue.add_actor_to_create(one_actor_request("q", "n9"));
+    requeue.update();
+    requeue.update();
+    requeue.add_task(make_task(10, "n9"));
+    restart_clock = 60.5;
+    requeue.schedule_new_tasks();
+    restart_clock = 61.0;
+    requeue.update();
+    check(requeue.pending_actors().size() == 1 && requeue.pending_actors()[0].spec.worker_id == "requeue-2" &&
+              requeue.task_queue().size() == 1 && requeue.task_queue().front().task_data[0] == 10,
+          "a restarted actor's task goes back to the head of the queue (lines 1145-1152)");
+
+    // actor_setup_completed names an actor of the pool (port-only convenience, see the header).
+    bool unknown = false;
+    try {
+        pool.actor_setup_completed("nobody");
+    } catch (const std::invalid_argument&) {
+        unknown = true;
+    }
+    check(unknown, "actor_setup_completed rejects an unknown actor");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -772,6 +1209,7 @@ int main(int argc, char** argv) {
     run_selection_checks();
     run_steal_checks();
     run_completion_checks();
+    run_pending_checks();
     if (g_failures != 0) {
         std::cerr << g_failures << " checks failed\n";
         return 1;

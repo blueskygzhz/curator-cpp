@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <set>
@@ -46,6 +48,99 @@ std::vector<std::vector<std::size_t>> split_by_chunk_size(std::size_t count, lon
 
 std::string actor_label(const ReadyActor& actor) { return actor.worker_id(); }
 
+// C(n, k) rounded to the nearest double. Upstream computes math.comb(n, i) exactly and converts it to float
+// when it multiplies (stats.binom_cdf); this does the same with base 2^32 limbs, so the rounding matches.
+// C(n, j + 1) = C(n, j) * (n - j) / (j + 1) is an exact division at every step.
+double binomial_coefficient_as_double(std::uint64_t n, std::uint64_t k) {
+    if (n > 0xffffffffULL) {
+        throw std::out_of_range("binom_cdf: n must fit in 32 bits");
+    }
+    std::vector<std::uint32_t> limbs(1, 1u);
+    for (std::uint64_t j = 0; j < k; ++j) {
+        const std::uint64_t factor = n - j;
+        std::uint64_t carry = 0;
+        for (std::size_t i = 0; i < limbs.size(); ++i) {
+            const std::uint64_t cur = static_cast<std::uint64_t>(limbs[i]) * factor + carry;
+            limbs[i] = static_cast<std::uint32_t>(cur & 0xffffffffULL);
+            carry = cur >> 32;
+        }
+        while (carry != 0) {
+            limbs.push_back(static_cast<std::uint32_t>(carry & 0xffffffffULL));
+            carry >>= 32;
+        }
+        const std::uint64_t divisor = j + 1;
+        std::uint64_t remainder = 0;
+        for (std::size_t i = limbs.size(); i-- > 0;) {
+            const std::uint64_t cur = (remainder << 32) | limbs[i];
+            limbs[i] = static_cast<std::uint32_t>(cur / divisor);
+            remainder = cur % divisor;
+        }
+        while (limbs.size() > 1 && limbs.back() == 0) {
+            limbs.pop_back();
+        }
+    }
+    std::size_t bits = 0;
+    for (std::size_t i = limbs.size(); i-- > 0;) {
+        if (limbs[i] != 0) {
+            std::uint32_t top = limbs[i];
+            std::size_t width = 0;
+            while (top != 0) {
+                top >>= 1;
+                ++width;
+            }
+            bits = 32 * i + width;
+            break;
+        }
+    }
+    auto bit_at = [&limbs](std::size_t index) -> std::uint64_t { return (limbs[index / 32] >> (index % 32)) & 1u; };
+    if (bits <= 64) {
+        std::uint64_t value = 0;
+        for (std::size_t b = bits; b-- > 0;) {
+            value = (value << 1) | bit_at(b);
+        }
+        return static_cast<double>(value);
+    }
+    // Keep the 64 most significant bits, and fold every lower bit into bit 0 as a sticky bit. Rounding to 53 bits
+    // looks at bits 0..10 of the 64, so this keeps the round-half-even decision exact.
+    const std::size_t shift = bits - 64;
+    std::uint64_t top = 0;
+    for (std::size_t b = 0; b < 64; ++b) {
+        top |= bit_at(shift + b) << b;
+    }
+    bool sticky = false;
+    for (std::size_t b = 0; b < shift && !sticky; ++b) {
+        sticky = bit_at(b) != 0;
+    }
+    if (sticky) {
+        top |= 1u;
+    }
+    return std::ldexp(static_cast<double>(top), static_cast<int>(shift));
+}
+
+// stats.binom_cdf (utils/stats.py): P(X <= k) for X ~ Binomial(n, p), with the same edge cases in the same order.
+double binom_cdf(long long k, long long n, double p) {
+    if (k < 0) {
+        return 0.0;
+    }
+    if (k >= n) {
+        return 1.0;
+    }
+    if (p == 0.0) {
+        return 1.0;
+    }
+    if (p == 1.0) {
+        return 0.0;
+    }
+    double cumulative = 0.0;
+    for (long long i = 0; i <= k; ++i) {
+        // comb * math.pow(p, i) * math.pow(1 - p, n - i), accumulated in order.
+        const double comb = binomial_coefficient_as_double(static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(i));
+        const double prob_term = comb * std::pow(p, static_cast<double>(i)) * std::pow(1.0 - p, static_cast<double>(n - i));
+        cumulative += prob_term;
+    }
+    return std::max(0.0, std::min(1.0, cumulative));
+}
+
 }  // namespace
 
 // ---- _Slot (lines 61-75) ------------------------------------------------------------------------
@@ -71,8 +166,13 @@ void Slot::set_task(const SlotData& task) {
 
 // ---- _ReadyActor (lines 78-148) -----------------------------------------------------------------
 
-ReadyActor::ReadyActor(ActorSpec actor_spec, std::size_t slot_count, double idle_time)
-    : spec_(std::move(actor_spec)), has_idle_time_(true), idle_time_(idle_time) {
+ReadyActor::ReadyActor(ActorSpec actor_spec, std::string group_id, std::size_t slot_count, double started_at,
+                       double idle_since)
+    : spec_(std::move(actor_spec)),
+      worker_group_id_(std::move(group_id)),
+      start_time_(started_at),
+      has_idle_time_(true),
+      idle_time_(idle_since) {
     // for _ in range(self._slots_per_actor): new_actor.slots.append(_Slot(None)) (lines 875-876)
     for (std::size_t i = 0; i < slot_count; ++i) {
         slots_.emplace_back();
@@ -146,6 +246,40 @@ WorkerGroup::WorkerGroup(WorkerGroupSpec worker_group_spec, WorkerGroupState ini
       actors_(std::move(worker_group_spec.actors)),
       state_(initial_state) {}
 
+WorkerGroupSpec WorkerGroup::spec() const {
+    WorkerGroupSpec out;
+    out.id = id_;
+    out.allocation_nodes = allocation_nodes_;
+    out.actors = actors_;
+    return out;
+}
+
+// ---- is_significant_job_failure (lines 242-289) -------------------------------------------------
+
+bool is_significant_job_failure(long long total_attempts, long long failed_attempts, double failure_threshold,
+                                double confidence_level) {
+    // Input validation (lines 274-281)
+    if (total_attempts <= 0 || failed_attempts < 0) {
+        throw std::invalid_argument("Attempt counts must be non-negative, and total attempts must be positive.");
+    }
+    if (failed_attempts > total_attempts) {
+        throw std::invalid_argument("Failed attempts cannot exceed total attempts.");
+    }
+    if (!(0 < failure_threshold && failure_threshold < 1)) {
+        throw std::invalid_argument("Failure threshold must be between 0 and 1.");
+    }
+    if (!(0 < confidence_level && confidence_level < 1)) {
+        throw std::invalid_argument("Confidence level must be between 0 and 1.");
+    }
+    // p_value = 1 - binom_cdf(failed_attempts - 1, total_attempts, failure_threshold) (line 284)
+    const double p_value = 1 - binom_cdf(failed_attempts - 1, total_attempts, failure_threshold);
+    // is_significant = float(p_value) < (1 - confidence_level) (line 287)
+    const bool is_significant = p_value < (1 - confidence_level);
+    // is_above_rate = (failed_attempts / total_attempts) > failure_threshold (line 288)
+    const bool is_above_rate = (static_cast<double>(failed_attempts) / static_cast<double>(total_attempts)) > failure_threshold;
+    return is_above_rate && is_significant;
+}
+
 // ---- ActorPool (lines 394-1494) -----------------------------------------------------------------
 
 ActorPool::ActorPool(std::string pool_name, std::size_t slot_count, std::size_t stage_batch_size, PoolParams params,
@@ -158,7 +292,14 @@ ActorPool::ActorPool(std::string pool_name, std::size_t slot_count, std::size_t 
       clock_(clock ? std::move(clock) : Clock(wall_clock_seconds)),
       num_null_tasks_(0),
       num_completed_tasks_(0),
-      num_dynamically_spawned_tasks_(0) {}
+      num_dynamically_spawned_tasks_(0),
+      num_actors_tried_to_start_(0),
+      num_actors_failed_to_start_(0),
+      created_actor_count_(0),
+      last_actor_restart_time_(0.0) {
+    // self._last_actor_restart_time = time.time() (line 497)
+    last_actor_restart_time_ = now();
+}
 
 std::size_t ActorPool::num_used_slots() const {
     // sum([x.num_used_slots for x in self._ready_actors.values()], 0) (lines 543-544)
@@ -199,6 +340,21 @@ std::size_t ActorPool::num_idle_actors() const {
     return ready_actors_.size() - num_running_actors();
 }
 
+std::size_t ActorPool::num_pending_actors() const {
+    // len(self._pending_actors) + len(self._pending_node_actors)
+    //     + sum(len(v) for v in self._actors_waiting_for_node_setup.values()) (lines 563-569)
+    std::size_t total = pending_actors_.size() + pending_node_actors_.size();
+    for (const auto& entry : actors_waiting_for_node_setup_) {
+        total += entry.second.size();
+    }
+    return total;
+}
+
+std::size_t ActorPool::num_actors() const {
+    // self.num_ready_actors + self.num_pending_actors (lines 579-582)
+    return ready_actors_.size() + num_pending_actors();
+}
+
 bool ActorPool::pop_completed_task(Task* out) {
     if (completed_tasks_.empty()) {
         return false;
@@ -235,46 +391,186 @@ bool ActorPool::has_free_slots() const {
     return static_cast<long long>(num_empty_slots()) >= 0;
 }
 
+void ActorPool::add_actor_to_delete(const std::string& worker_group_id) {
+    // self._worker_groups_to_delete.append(worker) (lines 627-628)
+    worker_groups_to_delete_.push_back(worker_group_id);
+}
+
+void ActorPool::add_actor_to_create(const WorkerGroupSpec& spec) {
+    // self._worker_groups_to_create.append(worker) (lines 630-631)
+    worker_groups_to_create_.push_back(spec);
+}
+
 void ActorPool::add_worker_group(const WorkerGroupSpec& spec) {
+    // _add_worker_group (lines 779-805), non-SPMD.
     if (spec.actors.empty()) {
         throw std::invalid_argument("worker group has no actors");
     }
     if (find_worker_group(spec.id) != nullptr) {
         throw std::invalid_argument("worker group already exists: " + spec.id);
     }
-    // self._worker_groups[worker_group.worker_group.id] = worker_group (line 805). The group starts
-    // in WAITING_FOR_SETUP (line 786) and becomes READY once every actor is ready (lines 883-896).
-    worker_groups_.emplace_back(spec, WorkerGroupState::kWaitingForSetup);
+    // assert len(worker.allocations) == 1 (line 803)
+    if (spec.allocation_nodes.size() != 1) {
+        throw std::logic_error("Non-SPMD actors should only have one allocation");
+    }
+    WorkerGroupSpec created = spec;
+    const std::string node = created.allocation_nodes.front();
+    for (ActorSpec& actor : created.actors) {
+        // _create_actor_for_worker_group(worker_group, worker.allocations[0], None, None) (line 804). The
+        // actor is placed on the allocation's node (line 731).
+        actor.node = node;
+        create_actor_for_worker_group(created.id, &actor);
+    }
+    // self._worker_groups[worker_group.worker_group.id] = worker_group (line 805)
+    worker_groups_.emplace_back(created, WorkerGroupState::kWaitingForSetup);
 }
 
-void ActorPool::actor_setup_completed(const std::string& worker_id) {
-    // _move_pending_actor_to_ready_or_handle_failure, the success branch (lines 866-881).
-    if (find_ready_actor(worker_id) != nullptr) {
-        throw std::invalid_argument("actor is already ready: " + worker_id);
+void ActorPool::create_actor_for_worker_group(const std::string& worker_group_id, ActorSpec* actor) {
+    // _create_actor_for_worker_group (lines 659-740), non-SPMD: the actor id (_make_actor_id, lines 742-745),
+    // the StageWorker actor on the node (lines 716-727), then the state for the node's setup (lines 730-740).
+    if (actor->worker_id.empty()) {
+        actor->worker_id = make_actor_id();
     }
-    WorkerGroup* group = nullptr;
-    ActorSpec spec;
-    for (WorkerGroup& candidate : worker_groups_) {
-        for (const ActorSpec& actor : candidate.actors()) {
-            if (actor.worker_id == worker_id) {
-                group = &candidate;
-                spec = actor;
-                break;
-            }
+    const ActorHandle handle = runtime_.create_actor(actor->worker_id, actor->node);
+    PendingActor pending;
+    pending.spec = *actor;
+    pending.worker_group_id = worker_group_id;
+    pending.handle = handle;
+    const std::string node = actor->node;
+    if (nodes_with_completed_setups_.count(node) != 0) {
+        // Node setup already done, proceed directly to individual setup (lines 732-734).
+        add_pending_actor(pending);
+    } else if (has_pending_node_actor(node)) {
+        // Node setup in progress, add to waiting list (lines 735-737).
+        add_actor_to_waiting_list(pending);
+    } else {
+        // No setup started for this node, designate this actor for node setup (lines 738-740).
+        add_node_setup_actor(pending);
+    }
+}
+
+std::string ActorPool::make_actor_id() {
+    // _make_actor_id (lines 742-745): the pool name and a running count.
+    ++created_actor_count_;
+    return name_ + "-" + std::to_string(created_actor_count_);
+}
+
+void ActorPool::add_actor_to_waiting_list(const PendingActor& actor) {
+    // self._actors_waiting_for_node_setup[node].append(...) (lines 807-814). The defaultdict creates the key on
+    // its first append, so the key goes at the end of the order.
+    const std::string node = actor.spec.node;
+    for (auto& entry : actors_waiting_for_node_setup_) {
+        if (entry.first == node) {
+            entry.second.push_back(actor);
+            return;
         }
-        if (group != nullptr) {
+    }
+    actors_waiting_for_node_setup_.emplace_back(node, std::vector<PendingActor>(1, actor));
+}
+
+void ActorPool::add_node_setup_actor(PendingActor actor) {
+    // Ask Ray to call "setup_on_node" on the actor and keep a reference to this call (lines 818-819).
+    actor.setup_call_ref = runtime_.setup_on_node(actor.handle);
+    // self._pending_node_actors[node] = _PendingNodeActor(...) (lines 820-824). Assigning an existing key keeps
+    // its position, as OrderedDict does.
+    const std::string node = actor.spec.node;
+    for (auto& entry : pending_node_actors_) {
+        if (entry.first == node) {
+            entry.second = actor;
+            return;
+        }
+    }
+    pending_node_actors_.emplace_back(node, actor);
+}
+
+void ActorPool::add_pending_actor(PendingActor actor) {
+    // Ask Ray to call "setup" on the actor and keep a reference to this call (lines 828-829).
+    actor.setup_call_ref = runtime_.setup(actor.handle);
+    // self._pending_actors[worker_id] = _PendingActor(...) (lines 830-834).
+    bool replaced = false;
+    for (PendingActor& entry : pending_actors_) {
+        if (entry.spec.worker_id == actor.spec.worker_id) {
+            entry = actor;
+            replaced = true;
             break;
         }
     }
+    if (!replaced) {
+        pending_actors_.push_back(actor);
+    }
+    ++num_actors_tried_to_start_;  // line 835
+}
+
+void ActorPool::move_pending_actor_to_ready_or_handle_failure(const std::string& actor_id) {
+    // actor = self._pending_actors.pop(actor_id) (line 839)
+    std::size_t index = pending_actors_.size();
+    for (std::size_t i = 0; i < pending_actors_.size(); ++i) {
+        if (pending_actors_[i].spec.worker_id == actor_id) {
+            index = i;
+            break;
+        }
+    }
+    if (index == pending_actors_.size()) {
+        throw std::logic_error("pending actor is missing: " + actor_id);  // KeyError upstream
+    }
+    const PendingActor actor = pending_actors_[index];
+    pending_actors_.erase(pending_actors_.begin() + static_cast<std::ptrdiff_t>(index));
+
+    // ray.get(actor.setup_call_ref) (line 842)
+    bool setup_failed = false;
+    std::string failure;
+    try {
+        runtime_.get_setup(actor.setup_call_ref);
+    } catch (const std::exception& error) {
+        setup_failed = true;
+        failure = error.what();
+    }
+    if (setup_failed) {
+        // lines 843-865
+        ++num_actors_failed_to_start_;                           // line 844
+        delete_worker_group(actor.worker_group_id);              // line 845
+        // max_setup_failure_percentage is None: fail the pipeline immediately (lines 848-849)
+        if (!params_.has_max_setup_failure_percentage) {
+            throw std::runtime_error("Actor " + actor_id + " failed during setup: " + failure);
+        }
+        // Otherwise the failure rate decides (lines 851-865)
+        const double threshold = params_.max_setup_failure_percentage / 100.0;
+        if (is_significant_job_failure(num_actors_tried_to_start_, num_actors_failed_to_start_, threshold)) {
+            throw std::runtime_error("Actor setup failed significantly for stage " + name_ + ".");
+        }
+        // "Ignoring actor setup failure for ..." (lines 862-865)
+        return;
+    }
+    // Setup successful, move to ready state (lines 866-881).
+    const double start_time = now();                                  // line 872
+    const double idle_time = now();                                   // line 879
+    ReadyActor new_actor(actor.spec, actor.worker_group_id, slots_per_actor_, start_time, idle_time);  // lines 869-876
+    const WorkerGroup* group = find_worker_group(actor.worker_group_id);
     if (group == nullptr) {
-        throw std::invalid_argument("no worker group contains actor: " + worker_id);
+        throw std::logic_error("worker group is missing: " + actor.worker_group_id);  // KeyError upstream
     }
-    // line 877: a newly ready actor belongs to a group that is still waiting for setup.
-    if (group->state() != WorkerGroupState::kWaitingForSetup) {
-        throw std::logic_error("worker group is not waiting for setup: " + group->id());
+    if (group->state() != WorkerGroupState::kWaitingForSetup) {  // assert (line 877)
+        throw std::logic_error("worker group is not waiting for setup: " + actor.worker_group_id);
     }
-    ready_actors_.emplace_back(spec, slots_per_actor_, now());
-    // _move_worker_group_to_ready_if_all_actors_ready (lines 883-896).
+    // self._ready_actors[worker_id] = new_actor (line 880)
+    ready_actors_.push_back(new_actor);
+    move_worker_group_to_ready_if_all_actors_ready(actor.worker_group_id);  // line 881
+}
+
+void ActorPool::move_worker_group_to_ready_if_all_actors_ready(const std::string& worker_group_id) {
+    // lines 883-896
+    WorkerGroup* group = find_worker_group(worker_group_id);
+    if (group == nullptr) {
+        throw std::logic_error("worker group is missing: " + worker_group_id);
+    }
+    if (group->state() != WorkerGroupState::kWaitingForSetup) {  // assert (lines 885-887)
+        throw std::logic_error("Worker group is not waiting for setup");
+    }
+    // Ensure we have actors to check (prevent race conditions), line 891.
+    if (group->actors().empty()) {
+        throw std::logic_error("Worker group " + worker_group_id + " has no actors, cannot transition to ready");
+    }
+    // Check that all the actors are in the ready state (line 894).
     bool all_ready = true;
     for (const ActorSpec& actor : group->actors()) {
         if (find_ready_actor(actor.worker_id) == nullptr) {
@@ -283,47 +579,180 @@ void ActorPool::actor_setup_completed(const std::string& worker_id) {
         }
     }
     if (all_ready) {
-        group->set_state(WorkerGroupState::kReady);
+        group->set_state(WorkerGroupState::kReady);  // line 896
     }
 }
 
-void ActorPool::delete_worker_group(const std::string& worker_group_id) {
-    // _delete_worker_group (lines 1102-1114): the allocator and the port registry calls are Ray side.
-    WorkerGroup* group = find_worker_group(worker_group_id);
-    if (group == nullptr) {
-        throw std::invalid_argument("unknown worker group: " + worker_group_id);
+void ActorPool::move_pending_actors_to_ready() {
+    // lines 898-919
+    if (pending_actors_.empty()) {
+        return;
     }
-    const std::vector<ActorSpec> actors = group->actors();
-    for (std::size_t i = 0; i < worker_groups_.size(); ++i) {
-        if (worker_groups_[i].id() == worker_group_id) {
-            worker_groups_.erase(worker_groups_.begin() + static_cast<std::ptrdiff_t>(i));
+    // setup_refs and actor_ids, in the order of the pending actors (lines 904-905).
+    std::vector<ObjectHandle> setup_refs;
+    std::vector<std::string> actor_ids;
+    for (const PendingActor& actor : pending_actors_) {
+        setup_refs.push_back(actor.setup_call_ref);
+        actor_ids.push_back(actor.spec.worker_id);
+    }
+    // ray.wait(setup_refs, num_returns=len(setup_refs), timeout=0, fetch_local=False) (line 908)
+    const std::vector<ObjectHandle> ready_refs = runtime_.wait_ready(setup_refs);
+    if (ready_refs.empty()) {
+        return;
+    }
+    for (ObjectHandle ready_ref : ready_refs) {
+        // ref_to_id_map.get(ready_ref) (lines 914-917)
+        std::string actor_id;
+        bool found = false;
+        for (std::size_t i = 0; i < setup_refs.size(); ++i) {
+            if (setup_refs[i] == ready_ref) {
+                actor_id = actor_ids[i];
+                found = true;
+                break;
+            }
+        }
+        // Check if still pending (might have been deleted), line 918.
+        if (found && !actor_id.empty()) {
+            bool still_pending = false;
+            for (const PendingActor& actor : pending_actors_) {
+                if (actor.spec.worker_id == actor_id) {
+                    still_pending = true;
+                    break;
+                }
+            }
+            if (still_pending) {
+                move_pending_actor_to_ready_or_handle_failure(actor_id);
+            }
+        }
+    }
+}
+
+void ActorPool::move_pending_node_actor_to_pending(const std::string& node_id) {
+    // node_setup_actor = self._pending_node_actors.pop(node_id) (line 923)
+    std::size_t index = pending_node_actors_.size();
+    for (std::size_t i = 0; i < pending_node_actors_.size(); ++i) {
+        if (pending_node_actors_[i].first == node_id) {
+            index = i;
             break;
         }
     }
-    for (const ActorSpec& actor : actors) {
-        // _try_delete_ready_actor (lines 1140-1155): the tasks of the actor's slots go back to the
-        // head of the queue, in slot order, then the actor is killed.
-        for (std::size_t i = 0; i < ready_actors_.size(); ++i) {
-            if (ready_actors_[i].worker_id() != actor.worker_id) {
+    if (index == pending_node_actors_.size()) {
+        throw std::logic_error("pending node actor is missing: " + node_id);  // KeyError upstream
+    }
+    const PendingActor node_setup_actor = pending_node_actors_[index].second;
+    pending_node_actors_.erase(pending_node_actors_.begin() + static_cast<std::ptrdiff_t>(index));
+    try {
+        // Block until node setup completes or fails (line 926)
+        runtime_.get_setup(node_setup_actor.setup_call_ref);
+        // self._nodes_with_completed_setups.add(node_id) (line 928)
+        nodes_with_completed_setups_.insert(node_id);
+        // Move the node setup actor itself to pending (individual setup) (line 931)
+        add_pending_actor(node_setup_actor);
+        // Move all waiting actors for this node to pending (lines 934-937). pop(node_id, []) removes the key.
+        std::vector<PendingActor> waiting;
+        for (std::size_t i = 0; i < actors_waiting_for_node_setup_.size(); ++i) {
+            if (actors_waiting_for_node_setup_[i].first == node_id) {
+                waiting = actors_waiting_for_node_setup_[i].second;
+                actors_waiting_for_node_setup_.erase(actors_waiting_for_node_setup_.begin() +
+                                                     static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+        for (const PendingActor& waiting_actor : waiting) {
+            add_pending_actor(waiting_actor);
+        }
+    } catch (const std::exception&) {
+        // lines 939-959: the node setup actor's group is deleted, then the failure is raised. The waiting
+        // actors stay in their list (the upstream TODO on retries, lines 944-958).
+        delete_worker_group(node_setup_actor.worker_group_id);
+        throw std::runtime_error("Node setup failed for stage " + name_ + " on node " + node_id + ".");
+    }
+}
+
+void ActorPool::check_pending_node_setup_actors() {
+    // lines 961-979
+    if (pending_node_actors_.empty()) {
+        return;
+    }
+    std::vector<ObjectHandle> node_setup_refs;
+    std::vector<std::string> node_ids;
+    for (const auto& entry : pending_node_actors_) {
+        node_setup_refs.push_back(entry.second.setup_call_ref);
+        node_ids.push_back(entry.first);
+    }
+    // ray.wait(node_setup_refs, num_returns=len, timeout=0, fetch_local=False) (line 969)
+    const std::vector<ObjectHandle> ready_refs = runtime_.wait_ready(node_setup_refs);
+    if (ready_refs.empty()) {
+        return;
+    }
+    for (ObjectHandle ready_ref : ready_refs) {
+        // ref_to_node_id_map.get(ready_ref) (lines 974-977)
+        std::string node_id;
+        bool found = false;
+        for (std::size_t i = 0; i < node_setup_refs.size(); ++i) {
+            if (node_setup_refs[i] == ready_ref) {
+                node_id = node_ids[i];
+                found = true;
+                break;
+            }
+        }
+        // Check if still pending node setup, line 978.
+        if (found && has_pending_node_actor(node_id)) {
+            move_pending_node_actor_to_pending(node_id);
+        }
+    }
+}
+
+void ActorPool::maybe_restart_long_running_actor() {
+    // lines 981-1023. Disabled when worker_max_lifetime_m is 0 (lines 990-991).
+    if (params_.worker_max_lifetime_m == 0) {
+        return;
+    }
+    // avoid restarting too many actors in one pool at once (lines 993-996)
+    const double time_from_last_restart_m = (now() - last_actor_restart_time_) / 60;
+    if (time_from_last_restart_m < static_cast<double>(params_.worker_restart_interval_m)) {
+        return;
+    }
+    // now find the longest-running actor (lines 997-1017)
+    const double lifetime_m = static_cast<double>(params_.worker_max_lifetime_m);
+    double max_running_time_m = 0;
+    bool found = false;
+    std::string group_to_restart;
+    for (const ReadyActor& actor : ready_actors_) {
+        // whether the actor has been running too long (lines 1003-1005)
+        const double running_time_m = (now() - actor.start_time()) / 60;
+        if (running_time_m <= lifetime_m) {
+            continue;
+        }
+        // whether the actor has a task that has been running too long (lines 1007-1012)
+        if (actor.num_used_slots() > 0) {
+            double oldest_task_scheduled_time = std::numeric_limits<double>::infinity();
+            for (std::size_t index : actor.used_slot_indices()) {
+                oldest_task_scheduled_time = std::min(oldest_task_scheduled_time,
+                                                      actor.slot(index).get_task().scheduled_time);
+            }
+            const double oldest_task_running_time_m = (now() - oldest_task_scheduled_time) / 60;
+            if (oldest_task_running_time_m >= lifetime_m * 0.6) {
+                // we better let it finish, otherwise this will be a live-lock
                 continue;
             }
-            ReadyActor& ready = ready_actors_[i];
-            for (std::size_t index : ready.used_slot_indices()) {
-                task_queue_.push_front(ready.slot(index).get_task().task);
-            }
-            runtime_.kill(actor.worker_id);
-            ready_actors_.erase(ready_actors_.begin() + static_cast<std::ptrdiff_t>(i));
-            break;
         }
-        // An actor of a group that never became ready has no runtime state here (its setup calls
-        // belong to the Ray side), so there is nothing to kill.
+        if (running_time_m > max_running_time_m) {
+            max_running_time_m = running_time_m;  // line 1015
+            found = true;
+            group_to_restart = actor.worker_group_id();
+        }
     }
-}
-
-void ActorPool::maybe_resize_num_slots_per_actor() {
-    // lines 1095-1100
-    for (ReadyActor& actor : ready_actors_) {
-        actor.maybe_resize_num_slots_per_actor(slots_per_actor_);
+    // restart the actor if we found one (lines 1019-1023)
+    if (found) {
+        WorkerGroupSpec deleted = delete_worker_group(group_to_restart);
+        // _add_worker_group(deleted_worker_group) creates the actors again with new ids (upstream
+        // _make_actor_id), so the old ids are cleared.
+        for (ActorSpec& actor : deleted.actors) {
+            actor.worker_id.clear();
+        }
+        add_worker_group(deleted);
+        last_actor_restart_time_ = now();
     }
 }
 
@@ -385,6 +814,156 @@ bool ActorPool::pick_worker_group_for_task(const Task& task, std::string* worker
     }
     *worker_group_id = best->id();
     return true;
+}
+
+void ActorPool::maybe_resize_num_slots_per_actor() {
+    // lines 1095-1100
+    for (ReadyActor& actor : ready_actors_) {
+        actor.maybe_resize_num_slots_per_actor(slots_per_actor_);
+    }
+}
+
+WorkerGroupSpec ActorPool::delete_worker_group(const std::string& worker_group_id) {
+    // _delete_worker_group (lines 1102-1114). The allocator and the port registry calls are not ported.
+    WorkerGroup* group = find_worker_group(worker_group_id);
+    if (group == nullptr) {
+        throw std::invalid_argument("unknown worker group: " + worker_group_id);
+    }
+    // self._worker_groups.pop(worker_group_id) (line 1104)
+    const WorkerGroupSpec spec = group->spec();
+    for (std::size_t i = 0; i < worker_groups_.size(); ++i) {
+        if (worker_groups_[i].id() == worker_group_id) {
+            worker_groups_.erase(worker_groups_.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+    }
+    // for actor_id in worker_group.actors: self._delete_actor(actor_id) (lines 1112-1113)
+    for (const ActorSpec& actor : spec.actors) {
+        delete_actor(actor.worker_id);
+    }
+    return spec;
+}
+
+void ActorPool::delete_actor(const std::string& worker_id) {
+    // _delete_actor (lines 1116-1127): the first state that holds the actor wins. An actor in no state is
+    // upstream's warning, which the port does not log.
+    const bool deleted = try_delete_pending_actor(worker_id) || try_delete_ready_actor(worker_id) ||
+                         try_delete_node_setup_actor(worker_id) || try_delete_waiting_for_node_setup_actor(worker_id);
+    (void)deleted;
+}
+
+bool ActorPool::try_delete_pending_actor(const std::string& worker_id) {
+    // _try_delete_pending_actor (lines 1129-1138)
+    for (std::size_t i = 0; i < pending_actors_.size(); ++i) {
+        if (pending_actors_[i].spec.worker_id == worker_id) {
+            pending_actors_.erase(pending_actors_.begin() + static_cast<std::ptrdiff_t>(i));
+            // actor.kill() (line 1134)
+            runtime_.kill(worker_id);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ActorPool::try_delete_ready_actor(const std::string& worker_id) {
+    // _try_delete_ready_actor (lines 1140-1155)
+    for (std::size_t i = 0; i < ready_actors_.size(); ++i) {
+        if (ready_actors_[i].worker_id() != worker_id) {
+            continue;
+        }
+        const ReadyActor actor = ready_actors_[i];
+        ready_actors_.erase(ready_actors_.begin() + static_cast<std::ptrdiff_t>(i));
+        // Return any tasks assigned to this actor back to the main queue, in slot order (lines 1146-1150).
+        for (std::size_t index : actor.used_slot_indices()) {
+            task_queue_.push_front(actor.slot(index).get_task().task);
+        }
+        runtime_.kill(worker_id);  // actor.kill() (line 1153)
+        return true;
+    }
+    return false;
+}
+
+bool ActorPool::try_delete_node_setup_actor(const std::string& worker_id) {
+    // _try_delete_node_setup_actor (lines 1157-1188)
+    std::size_t index = pending_node_actors_.size();
+    for (std::size_t i = 0; i < pending_node_actors_.size(); ++i) {
+        if (pending_node_actors_[i].second.spec.worker_id == worker_id) {
+            index = i;
+            break;
+        }
+    }
+    if (index == pending_node_actors_.size()) {
+        return false;
+    }
+    const std::string node_id = pending_node_actors_[index].first;
+    // actor_to_remove_node.kill() (line 1169)
+    runtime_.kill(worker_id);
+    // self._pending_node_actors.pop(node_id_to_remove) (line 1171)
+    pending_node_actors_.erase(pending_node_actors_.begin() + static_cast<std::ptrdiff_t>(index));
+    // If other actors were waiting for this node setup, promote the next one (lines 1173-1186).
+    for (std::size_t i = 0; i < actors_waiting_for_node_setup_.size(); ++i) {
+        if (actors_waiting_for_node_setup_[i].first != node_id) {
+            continue;
+        }
+        std::vector<PendingActor>& waiting_list = actors_waiting_for_node_setup_[i].second;
+        if (waiting_list.empty()) {
+            break;
+        }
+        const PendingActor next_actor = waiting_list.front();
+        waiting_list.erase(waiting_list.begin());
+        // _add_node_setup_actor(next_actor.actor_ref, next_actor.metadata) (line 1180). It only touches the pending
+        // node actors, so the reference to waiting_list stays valid for the update below.
+        add_node_setup_actor(next_actor);
+        // An empty list drops its key; otherwise the list stays in place (lines 1182-1185).
+        if (waiting_list.empty()) {
+            actors_waiting_for_node_setup_.erase(actors_waiting_for_node_setup_.begin() +
+                                                 static_cast<std::ptrdiff_t>(i));
+        }
+        break;
+    }
+    return true;
+}
+
+bool ActorPool::try_delete_waiting_for_node_setup_actor(const std::string& worker_id) {
+    // _try_delete_waiting_for_node_setup_actor (lines 1190-1216)
+    for (std::size_t key = 0; key < actors_waiting_for_node_setup_.size(); ++key) {
+        std::vector<PendingActor>& waiting_list = actors_waiting_for_node_setup_[key].second;
+        for (std::size_t i = 0; i < waiting_list.size(); ++i) {
+            if (waiting_list[i].spec.worker_id != worker_id) {
+                continue;
+            }
+            // waiting_actor.kill() (line 1198), then remove it from the list (line 1208).
+            runtime_.kill(worker_id);
+            waiting_list.erase(waiting_list.begin() + static_cast<std::ptrdiff_t>(i));
+            // If the list becomes empty, remove the node entry entirely (lines 1210-1214).
+            if (waiting_list.empty()) {
+                actors_waiting_for_node_setup_.erase(actors_waiting_for_node_setup_.begin() +
+                                                     static_cast<std::ptrdiff_t>(key));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void ActorPool::delete_worker_groups() {
+    // lines 1218-1221: deque.pop() takes from the right, so the last queued deletion runs first.
+    while (!worker_groups_to_delete_.empty()) {
+        const std::string worker_group_id = worker_groups_to_delete_.back();
+        worker_groups_to_delete_.pop_back();
+        delete_worker_group(worker_group_id);
+    }
+}
+
+void ActorPool::adjust_actors() {
+    // _adjust_actors (lines 1223-1231)
+    delete_worker_groups();
+    // while self._worker_groups_to_create: pop() from the right, as above.
+    while (!worker_groups_to_create_.empty()) {
+        const WorkerGroupSpec spec = worker_groups_to_create_.back();
+        worker_groups_to_create_.pop_back();
+        add_worker_group(spec);
+    }
 }
 
 void ActorPool::schedule_task_on_worker_group(const std::string& worker_group_id) {
@@ -667,13 +1246,20 @@ void ActorPool::work_steal() {
 }
 
 void ActorPool::update() {
-    // lines 1470-1494, the scheduling phases only. Phase 1: adjust slot counts on ready actors.
+    // lines 1470-1494, in upstream order.
+    // 1. Adjust slot counts on ready actors if needed
     maybe_resize_num_slots_per_actor();
-    // Phases 2-5 (node setup, individual setup, actor creation/deletion, long-running restarts) are
-    // Ray-side state and are not modelled here.
-    // 6. Check for and process results from completed tasks.
+    // 2. Check for completed node setups and advance waiting/setup actors
+    check_pending_node_setup_actors();
+    // 3. Check for completed individual setups and move actors to ready
+    move_pending_actors_to_ready();
+    // 4. Apply any requested actor additions or deletions
+    adjust_actors();
+    // 5. Restart long-running actors if configured to do so
+    maybe_restart_long_running_actor();
+    // 6. Check for and process results from completed tasks
     process_completed_tasks();
-    // 7. Schedule new tasks onto idle slots of ready actors.
+    // 7. Schedule new tasks onto idle slots of ready actors
     schedule_new_tasks();
     if (params_.enable_work_stealing) {
         // 8. Rebalance queued tasks via work-stealing.
@@ -681,6 +1267,48 @@ void ActorPool::update() {
         // 9. Schedule any stolen tasks.
         schedule_new_tasks();
     }
+}
+
+void ActorPool::actor_setup_completed(const std::string& worker_id) {
+    // Port-only convenience (not in upstream); see the header.
+    if (!has_actor(worker_id)) {
+        throw std::invalid_argument("no actor named " + worker_id);
+    }
+    check_pending_node_setup_actors();
+    move_pending_actors_to_ready();
+}
+
+bool ActorPool::has_actor(const std::string& worker_id) const {
+    if (find_ready_actor(worker_id) != nullptr) {
+        return true;
+    }
+    for (const PendingActor& actor : pending_actors_) {
+        if (actor.spec.worker_id == worker_id) {
+            return true;
+        }
+    }
+    for (const auto& entry : pending_node_actors_) {
+        if (entry.second.spec.worker_id == worker_id) {
+            return true;
+        }
+    }
+    for (const auto& entry : actors_waiting_for_node_setup_) {
+        for (const PendingActor& actor : entry.second) {
+            if (actor.spec.worker_id == worker_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ActorPool::has_pending_node_actor(const std::string& node) const {
+    for (const auto& entry : pending_node_actors_) {
+        if (entry.first == node) {
+            return true;
+        }
+    }
+    return false;
 }
 
 const WorkerGroup* ActorPool::find_worker_group(const std::string& id) const {
