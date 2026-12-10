@@ -29,7 +29,8 @@ public:
     }
     // A value in [0, 2^bits)
     std::uint32_t bits(unsigned n) {
-        return static_cast<std::uint32_t>(next()) & ((std::uint32_t{1} << n) - 1);
+        // 64-bit mask: a 32-bit shift by 32 is undefined behaviour in C++ (it folds differently per -O level).
+        return static_cast<std::uint32_t>(next()) & static_cast<std::uint32_t>((std::uint64_t{1} << n) - 1);
     }
 
 private:

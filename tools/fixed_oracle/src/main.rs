@@ -13,7 +13,8 @@ impl Lcg {
     }
     // A value in [0, 2^bits)
     fn bits(&mut self, bits: u32) -> u32 {
-        (self.next() as u32) & ((1u32 << bits) - 1)
+        // 64-bit mask: a 32-bit shift by 32 wraps silently in release builds (mask 0), not what is meant.
+        (self.next() as u32) & (((1u64 << bits) - 1) as u32)
     }
 }
 
