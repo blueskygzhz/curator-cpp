@@ -158,7 +158,9 @@ ray start --head --port 6379
 - SPMD 阶段见下一节。
 - 尚无在 GPU 集群上的运行验证：`tools/acceptance/check.py` 的 `gpu.loop` 仍为 OPEN。
 
-**SPMD 阶段（loop）：支持范围与未验证点**：阶段的 `resources.is_spmd`（`curator::Resources::is_spmd`，默认 false）为真时走 SPMD 路径。代码与单元检查（`curator.cosmos_xenna_spmd_loop`、`curator.rendezvous_port`）覆盖的范围：
+**阶段资源配置键**：每个阶段的 JSON 配置都可以声明 `cpus`（默认 1）、`gpus`、`gpu_memory_gb`（与 `gpus` 互斥）和 `is_spmd`（布尔，默认 false）。这些键由 `resources_from_config`（`src/stages/base.cc`）统一解析，与上游 cosmos-xenna `Resources` 的字段名一致；`is_spmd` 是 cosmos-xenna 的字段（NeMo Curator 自己的 `Resources` 没有它，其适配器只传 cpus 与 gpus）。`is_spmd: true` 时 `gpus` 必须为不小于 1 的整数，否则在配置阶段报错，报错文案与上游 `to_worker_shape` 的 `Invalid shape` 一致。以前 `TextLengthFilter` 与 `ExactDuplicates` 接受 `cpus`/`gpus` 却不应用，现已修正。
+
+**SPMD 阶段（loop）：支持范围与未验证点**：阶段的 `resources.is_spmd` 为真时走 SPMD 路径。代码与单元检查（`curator.cosmos_xenna_spmd_loop`、`curator.rendezvous_port`、`curator.stage_registry`）覆盖的范围：
 
 - 形状：`loop_pool.cc` 的 `stage_pool_params` 把 `is_spmd` 写入 PoolParams（上游 `actor_pool.py` 473 行）。
 - 每个 worker group 按 GPU 切分，每 GPU 一个 actor：rank 为切分序号，world size 为切分数，local rank 为该 GPU 的索引（`actor_pool.cc` 的 `add_spmd_worker_group` 与 `create_actor_for_worker_group`，上游 779-805、659-740 行）。

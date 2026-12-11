@@ -94,7 +94,7 @@ ScoreFilterStage::ScoreFilterStage(const std::string& config_json)
     : ProcessingStage("ScoreFilter") {
     const stage_detail::StageConfig config("ScoreFilter", config_json);
     config.reject_unknown({"filters", "preset", "text_fields", "score_fields", "invert", "lang",
-                           "name", "cpus", "gpus", "gpu_memory_gb", "batch_size", "num_workers",
+                           "name", "cpus", "gpus", "gpu_memory_gb", "is_spmd", "batch_size", "num_workers",
                            "num_workers_per_node", "runtime_env"});
 
     // with_() keys first: they own the name and the resource/sizing knobs.
@@ -103,8 +103,7 @@ ScoreFilterStage::ScoreFilterStage(const std::string& config_json)
         set_name(kwargs.at("name"));
     }
     runtime_env_ = stage_runtime_env(config);
-    resources_ = Resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
-                           config.number("gpus", 0.0));
+    resources_ = resources_from_config(config);
     if (config.has("batch_size")) {
         has_batch_size_ = true;
         batch_size_ = config.integer("batch_size", 1);
@@ -226,15 +225,14 @@ DocumentFilterOptions filter_fn_options(const std::string& fragment) {
 FilterStage::FilterStage(const std::string& config_json) : ProcessingStage("filter") {
     const stage_detail::StageConfig config("Filter", config_json);
     config.reject_unknown({"filter_fn", "filter_field", "invert", "verbose", "lang", "name", "cpus",
-                           "gpus", "gpu_memory_gb", "batch_size", "num_workers",
+                           "gpus", "gpu_memory_gb", "is_spmd", "batch_size", "num_workers",
                            "num_workers_per_node", "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
     runtime_env_ = stage_runtime_env(config);
-    resources_ = Resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
-                           config.number("gpus", 0.0));
+    resources_ = resources_from_config(config);
     if (config.has("batch_size")) {
         has_batch_size_ = true;
         batch_size_ = config.integer("batch_size", 1);
@@ -344,13 +342,14 @@ TextLengthFilterStage::TextLengthFilterStage(const std::string& config_json)
     : ProcessingStage("TextLengthFilter") {
     const stage_detail::StageConfig config("TextLengthFilter", config_json);
     config.reject_unknown({"min_length", "max_length", "text_field", "name", "cpus", "gpus",
-                           "gpu_memory_gb", "batch_size", "num_workers", "num_workers_per_node",
+                           "gpu_memory_gb", "is_spmd", "batch_size", "num_workers", "num_workers_per_node",
                            "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
     runtime_env_ = stage_runtime_env(config);
+    resources_ = resources_from_config(config);
     has_min_length_ = config.has("min_length");
     min_length_ = config.integer("min_length", 0);
     has_max_length_ = config.has("max_length");
@@ -395,12 +394,13 @@ ExactDedupStage::ExactDedupStage(const std::string& config_json)
     : ProcessingStage("ExactDuplicates") {
     const stage_detail::StageConfig config("ExactDuplicates", config_json);
     config.reject_unknown({"text_field", "normalize_text", "batch_size", "name", "cpus", "gpus",
-                           "gpu_memory_gb", "num_workers", "num_workers_per_node", "runtime_env"});
+                           "gpu_memory_gb", "is_spmd", "num_workers", "num_workers_per_node", "runtime_env"});
     const std::map<std::string, std::string> kwargs = config.with_kwargs();
     if (kwargs.count("name")) {
         set_name(kwargs.at("name"));
     }
     runtime_env_ = stage_runtime_env(config);
+    resources_ = resources_from_config(config);
     batch_size_ = config.integer("batch_size", 1);
     if (batch_size_ <= 0) {
         throw std::invalid_argument("batch_size must be positive");

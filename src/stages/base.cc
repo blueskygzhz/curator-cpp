@@ -1,11 +1,32 @@
 // Ports of ProcessingStage.with_ and CompositeStage._apply_with_ (stages/base.py).
 
 #include "curator/stages/base.h"
+#include "curator/stages/config_json.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace curator {
+
+Resources resources_from_config(const stage_detail::StageConfig& config) {
+    Resources resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
+                        config.number("gpus", 0.0));
+    resources.is_spmd = config.boolean("is_spmd", false);
+    if (resources.is_spmd) {
+        const double whole = std::round(resources.gpus);
+        if (resources.gpus < 1.0 || std::fabs(resources.gpus - whole) > 1e-6) {
+            char text[256];
+            std::snprintf(text, sizeof text,
+                          "Invalid shape: Resources(cpus=%g, gpus=%g, is_spmd=true). If self.is_spmd is True, "
+                          "self.gpus needs to be an integer > 0 (e.g. 1, 2, 3, 3.0).",
+                          resources.cpus, resources.gpus);
+            throw std::invalid_argument(text);
+        }
+    }
+    return resources;
+}
 
 std::shared_ptr<ProcessingStage> ProcessingStage::with_(const std::map<std::string, std::string>& kwargs) {
     for (const auto& entry : kwargs) {

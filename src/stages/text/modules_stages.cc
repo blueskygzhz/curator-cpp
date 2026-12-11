@@ -50,7 +50,7 @@ void ModuleStage::apply_common_config(const std::string& class_name, const std::
                                       const std::vector<std::string>& known) {
     const stage_detail::StageConfig config(class_name, config_json);
     std::vector<std::string> allowed = known;
-    allowed.insert(allowed.end(), {"name", "cpus", "gpus", "gpu_memory_gb", "batch_size",
+    allowed.insert(allowed.end(), {"name", "cpus", "gpus", "gpu_memory_gb", "is_spmd", "batch_size",
                                    "num_workers", "num_workers_per_node", "runtime_env"});
     config.reject_unknown(allowed);
 
@@ -59,8 +59,7 @@ void ModuleStage::apply_common_config(const std::string& class_name, const std::
         set_name(kwargs.at("name"));
     }
     runtime_env_ = stage_runtime_env(config);
-    resources_ = Resources(config.number("cpus", 1.0), config.number("gpu_memory_gb", 0.0),
-                           config.number("gpus", 0.0));
+    resources_ = resources_from_config(config);
     if (config.has("batch_size")) {
         has_batch_size_ = true;
         batch_size_ = config.integer("batch_size", 1);

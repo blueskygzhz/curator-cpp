@@ -105,6 +105,7 @@ public:
 
     std::string class_name() const override { return "TextLengthFilter"; }
     bool has_batch_size() const override { return false; }
+    Resources resources() const override { return resources_; }
     std::string runtime_env() const override { return runtime_env_; }
     bool has_num_workers() const override { return has_num_workers_; }
     long long num_workers() const override { return num_workers_; }
@@ -118,6 +119,7 @@ private:
     bool has_max_length_ = false;
     long long max_length_ = 0;
     std::string text_field_;
+    Resources resources_;
     std::string runtime_env_;
     bool has_num_workers_ = false;
     long long num_workers_ = 0;
@@ -137,6 +139,7 @@ public:
     bool is_barrier() const override { return true; }
     bool has_batch_size() const override { return true; }
     long long batch_size() const override { return batch_size_; }
+    Resources resources() const override { return resources_; }
     std::string runtime_env() const override { return runtime_env_; }
     bool has_num_workers() const override { return has_num_workers_; }
     long long num_workers() const override { return num_workers_; }
@@ -149,6 +152,7 @@ public:
 private:
     std::string text_field_;
     bool normalize_text_ = false;
+    Resources resources_;
     std::string runtime_env_;
     long long batch_size_ = 1;
     bool has_num_workers_ = false;

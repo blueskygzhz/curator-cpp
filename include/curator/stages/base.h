@@ -66,6 +66,17 @@ struct StageInputSpecs {
     std::vector<std::pair<std::string, StageInputSpec>> per_task;
 };
 
+namespace stage_detail {
+class StageConfig;
+}
+
+// The resources a stage declares in its config: cpus, gpus, gpu_memory_gb and is_spmd (cosmos-xenna
+// Resources.is_spmd, pipelines/private/resources.py: one actor per GPU as an SPMD worker group). Every stage
+// reads its resources through this function, so a declared value is always applied. Before this, TextLengthFilter
+// and ExactDedup accepted cpus/gpus and dropped them. is_spmd must be a JSON boolean; with is_spmd, gpus must be an
+// integer of at least 1, the check cosmos-xenna makes when it builds the worker shape (Resources.to_worker_shape).
+Resources resources_from_config(const stage_detail::StageConfig& config);
+
 // Port of stages/base.py ProcessingStage (the framework-facing surface).
 class ProcessingStage {
 public:

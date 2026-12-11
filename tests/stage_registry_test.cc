@@ -742,6 +742,51 @@ void check_filter() {
           "a name key must override the default name");
 }
 
+// Declared resources reach the stage (Resources, cosmos-xenna pipelines/private/resources.py). Before this check
+// TextLengthFilter and ExactDuplicates accepted cpus/gpus and dropped them; is_spmd is the cosmos-xenna field
+// (one actor per GPU) and must be a boolean with an integer gpus >= 1.
+void check_declared_resources() {
+    check(!curator::build_stage("ScoreFilter", "{\"filters\": [{\"filter\": \"word-count\", \"min\": 2}]}")
+               ->resources().is_spmd,
+          "is_spmd defaults to false");
+
+    const curator::Resources spmd = curator::build_stage(
+        "ScoreFilter", "{\"filters\": [{\"filter\": \"word-count\", \"min\": 2}], \"is_spmd\": true, \"gpus\": 2}")
+        ->resources();
+    check(spmd.is_spmd && spmd.gpus == 2.0, "is_spmd and gpus reach the scoring stage");
+
+    check(curator::build_stage("TextLengthFilter", "{\"min_length\": 1, \"cpus\": 4}")->resources().cpus == 4.0,
+          "TextLengthFilter applies its declared cpus");
+    check(curator::build_stage("ExactDuplicates", "{\"cpus\": 3}")->resources().cpus == 3.0,
+          "ExactDuplicates applies its declared cpus");
+
+    const curator::Resources splitter = curator::build_stage(
+        "DocumentSplitter", "{\"separator\": \"\\n\", \"is_spmd\": true, \"gpus\": 4}")->resources();
+    check(splitter.is_spmd && splitter.gpus == 4.0, "is_spmd reaches a module stage");
+
+    check(throws_invalid_argument([] {
+              curator::build_stage("ScoreFilter", "{\"filters\": [{\"filter\": \"word-count\", \"min\": 2}], "
+                                                  "\"is_spmd\": true, \"gpus\": 1.5}");
+          }),
+          "an SPMD stage needs an integer gpus");
+    check(throws_invalid_argument([] {
+              curator::build_stage("ScoreFilter", "{\"filters\": [{\"filter\": \"word-count\", \"min\": 2}], "
+                                                  "\"is_spmd\": true, \"gpus\": 0}");
+          }),
+          "an SPMD stage needs gpus of at least 1");
+    check(throws_invalid_argument([] {
+              curator::build_stage("ScoreFilter", "{\"filters\": [{\"filter\": \"word-count\", \"min\": 2}], "
+                                                  "\"is_spmd\": \"yes\"}");
+          }),
+          "is_spmd must be a JSON boolean");
+    check(throws_invalid_argument([] {
+              curator::build_stage("ExactDuplicates", "{\"cpus\": 1, \"gpus\": 1, \"gpu_memory_gb\": 8}");
+          }),
+          "gpus and gpu_memory_gb are mutually exclusive");
+    check(throws_invalid_argument([] { curator::build_stage("ExactDuplicates", "{\"unknown_key\": 1}"); }),
+          "unknown keys are still rejected");
+}
+
 int main() {
     try {
         check_registered_names();
@@ -761,6 +806,7 @@ int main() {
         check_add_id();
         check_jsonl_reader();
         check_filter();
+        check_declared_resources();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
