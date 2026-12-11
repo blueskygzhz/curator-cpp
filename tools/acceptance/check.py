@@ -118,6 +118,11 @@ GATES.append({"name": "fixture.actor_pool", "description": "ActorPool scheduling
                                  "tests/fixtures/cosmos_actor_pool_fixture.txt", to_stdout=True), "optional": None})
 
 
+GATES.append({"name": "fixture.spmd", "description": "ActorPool SPMD fixture (ranks, rendezvous ports, one actor per GPU, env vars) reproduces byte-for-byte",
+              "fn": fixture_gate("fixture.spmd", "tools/fixtures/cosmos_spmd/gen_fixture.py",
+                                 "tests/fixtures/cosmos_spmd_fixture.txt", to_stdout=True), "optional": None})
+
+
 GATES.append({"name": "fixture.pipeline_loop", "description": "streaming run_pipeline loop fixture reproduces byte-for-byte",
               "fn": fixture_gate("fixture.pipeline_loop", "tools/fixtures/cosmos_pipeline_loop/gen_fixture.py",
                                  "tests/fixtures/cosmos_pipeline_loop_fixture.txt", to_stdout=True), "optional": None})

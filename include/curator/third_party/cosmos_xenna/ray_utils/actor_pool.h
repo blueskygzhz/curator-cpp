@@ -28,6 +28,12 @@
 //     (1116-1127), _try_delete_pending_actor (1129-1138), _try_delete_ready_actor (1140-1155),
 //     _try_delete_node_setup_actor (1157-1188), _try_delete_waiting_for_node_setup_actor (1190-1216),
 //     delete_worker_groups (1218-1221) and _adjust_actors (1223-1231).
+//   * SPMD (is_spmd, actor_pool.py 473): _get_rendevous_params_for_node (368-391) through
+//     ActorRuntime::pick_rendezvous, _NodePortRegistry (320-346) and ClusterPortRegistry (349-364),
+//     _find_rendevous_params_for_worker_group (747-777), the per-GPU split of _add_worker_group (779-805), the SPMD
+//     branch of _create_actor_for_worker_group (659-740: rank, local_rank, world_size, rendezvous, the one-GPU
+//     check, the env vars, no CUDA_VISIBLE_DEVICES), the port release in _delete_worker_group (1109-1110), the
+//     primary rule (rank 0, line 1283), and the restart that is disabled for SPMD (988-989).
 //   * _schedule_task_on_worker_group (1233-1239), _schedule_task_on_actor (1241-1260) and
 //     _schedule_new_tasks (1262-1272): FIFO from the head of the task queue.
 //   * _process_completed_task (1422-1459) and _process_completed_tasks (1274-1319): the completed
@@ -39,10 +45,12 @@
 //   * update (1470-1494): all nine phases, in upstream order.
 //
 // Not ported:
-//   * SPMD worker groups: the per-GPU split, the NCCL rendezvous (_find_rendevous_params_for_worker_group,
-//     _get_rendevous_params_for_node) and the cluster port registry. The pool is the non-SPMD path.
-//   * resources.WorkerResources.from_internal. The allocator calls (add_worker / remove_worker) are not made
-//     here: they are reported to a WorkerGroupObserver (set_worker_group_observer) at the same points. The
+//   * ray.util.get_node_ip_address and portpicker.pick_unused_port run on the node in upstream. They are the two
+//     ActorRuntime primitives node_ip / pick_unused_port; the retry loop of _get_rendevous_params_for_node is
+//     ActorRuntime::pick_rendezvous, which the runtime may override.
+//   * resources.WorkerResources.from_internal: the caller gives each SPMD allocation's node and GPU indices (the
+//     allocator's public indices), as WorkerGroupSpec documents. The allocator calls (add_worker / remove_worker)
+//     are not made here: they are reported to a WorkerGroupObserver (set_worker_group_observer) at the same points. The
 //     worker group's allocation nodes and GPU indices (WorkerGroupSpec::allocation_gpu_indices, which LoopPool
 //     reads through the allocator) are the only placement data the pool reads.
 //   * stop(), make_stats / calc_median_rate_estimate / to_stats, get_actor_ids, the rate estimator, the
@@ -62,6 +70,10 @@
 //     ValueError) keep their classes.
 //   * actor_setup_completed(worker_id) is a port-only convenience. It runs the setup-result phases of
 //     update (steps 2 and 3) so that a setup the runtime reports complete becomes ready now.
+//   * SPMD: the one-GPU error says how many GPU allocations the actor has, not upstream's repr of the list (the
+//     port keeps GPU indices, not GpuAllocation objects). An SPMD group is given its allocations (nodes and GPU
+//     indices) and no actors; the pool makes the per-GPU actors itself, as upstream's split does.
+//   * SPMD: an actor with no GPU raises std::logic_error (upstream's IndexError, line 686), before the rank check.
 //
 // Python -> C++ mapping:
 //   Task (actor_pool.py:210)        -> pipelines::streaming::Task (streaming_queue.h), the same type
@@ -85,11 +97,13 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "curator/third_party/cosmos_xenna/pipelines/private/resources.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/streaming_queue.h"
 #include "curator/third_party/cosmos_xenna/ray_utils/stage_worker.h"
 
@@ -105,6 +119,8 @@ using ObjectHandle = std::int64_t;
 using ActorHandle = std::int64_t;
 // time.time(), in seconds.
 using Clock = std::function<double()>;
+// resources.NcclRendevousParams (master_addr, master_port).
+using NcclRendevousParams = pipelines::private_::NcclRendevousParams;
 
 // actor_pool.PoolParams (lines 224-231) and the stage.Params fields the pool reads (stage.py lines 58-82).
 // Defaults are upstream's.
@@ -124,6 +140,10 @@ struct PoolParams {
     // stage.Params.modify_cuda_visible_devices_env_var (stage.py line 82; specs.py 550-555). When true, each
     // actor gets CUDA_VISIBLE_DEVICES from its allocation (actor_pool.py 673 and 700-703).
     bool modify_cuda_visible_devices_env_var = true;
+    // stage.Params.shape.is_spmd() (actor_pool.py line 473). An SPMD pool creates one actor per GPU of each
+    // allocation, sets rank/local_rank/world_size and the rendezvous env vars, does not set CUDA_VISIBLE_DEVICES
+    // (line 673), and keeps the rendezvous ports in the cluster port registry.
+    bool is_spmd = false;
 };
 
 // _SlotData (lines 51-58): the task in a slot, when it was scheduled, and its process_data reference.
@@ -155,18 +175,27 @@ private:
 struct ActorSpec {
     std::string worker_id;
     std::string node;
-    // rank == 0 or rank is None (line 1283). A non-SPMD actor is primary.
+    // rank == 0 or rank is None (line 1283). A non-SPMD actor is primary. An SPMD actor is primary when rank is 0.
     bool is_primary = true;
     // GpuResources.index of each GPU in the actor's allocation (the allocation's gpus, as the pool reads them for
     // CUDA_VISIBLE_DEVICES, actor_pool.py 700-703). Set by the pool from WorkerGroupSpec::allocation_gpu_indices.
     std::vector<std::size_t> gpu_indices;
+    // SPMD only (actor_pool.py lines 685-690): metadata.rank (has_rank; a non-SPMD actor has rank None),
+    // metadata.world_size, metadata.local_rank (the GPU's index) and metadata.rendevous_params (has_rendezvous).
+    bool has_rank = false;
+    long long rank = 0;
+    long long world_size = 0;
+    long long local_rank = 0;
+    bool has_rendezvous = false;
+    NcclRendevousParams rendezvous;
 };
 
 // _WorkerGroupState (lines 292-294).
 enum class WorkerGroupState { kWaitingForSetup = 0, kReady = 1 };
 
 // The parts of resources.WorkerGroup that the scheduling logic reads: the id, the node of each
-// allocation (node_id / primary_node_id, lines 309-317) and the actors of the group.
+// allocation (node_id / primary_node_id, lines 309-317) and the actors of the group. An SPMD group gives its
+// allocations and leaves actors empty: the pool makes one actor per GPU (add_worker_group).
 struct WorkerGroupSpec {
     std::string id;
     // resources.WorkerGroup.allocations[i].node, in allocation order.
@@ -199,6 +228,7 @@ public:
 private:
     std::string id_;
     std::vector<std::string> allocation_nodes_;
+    std::vector<std::vector<std::size_t>> allocation_gpu_indices_;
     std::vector<ActorSpec> actors_;
     WorkerGroupState state_;
 };
@@ -238,6 +268,19 @@ public:
         (void)env_vars;
         return create_actor(worker_id, node);
     }
+
+    // ray.util.get_node_ip_address() on the node (actor_pool.py line 386). SPMD pools only. The default throws: a
+    // runtime that does not place SPMD groups keeps it.
+    virtual std::string get_node_ip_address(const std::string& node_id);
+
+    // portpicker.pick_unused_port() on the node (line 388). SPMD pools only; the default throws.
+    virtual long long pick_unused_port(const std::string& node_id);
+
+    // _get_rendevous_params_for_node(node_id, already_used_ports) (lines 368-391): the node's IP address, and a
+    // port picked by pick_unused_port that is not in used_ports. At most 100 picks; the 100th failure throws
+    // std::runtime_error (line 391). The default is the upstream body over the two primitives above; a runtime
+    // may override the whole call (for example, run it on the node).
+    virtual NcclRendevousParams pick_rendezvous(const std::string& node_id, const std::set<long long>& used_ports);
 
     // actor.setup_on_node.remote() (line 819): the reference of the node setup call.
     virtual ObjectHandle setup_on_node(ActorHandle actor) = 0;
@@ -334,6 +377,41 @@ public:
     virtual void on_worker_group_removed(const std::string& worker_group_id) = 0;
 };
 
+// _NodePortRegistry (actor_pool.py lines 320-346): the rendezvous ports used on one node, and the worker group
+// that registered each. Ports are released per worker group, as upstream does.
+class NodePortRegistry {
+public:
+    // register_port (lines 327-331): the port's owner is replaced, and the group's set gains the port.
+    void register_port(long long port, const std::string& owned_worker_group_id);
+    // clear_port (lines 333-338): removes every port the group registered, even one another group now owns.
+    void clear_port(const std::string& owned_worker_group_id);
+    // get_used_ports (lines 340-342).
+    std::set<long long> get_used_ports() const;
+    // is_empty (lines 344-346).
+    bool is_empty() const { return port_registry_.empty(); }
+
+private:
+    std::map<long long, std::string> port_registry_;  // port -> owned_worker_group_id
+    std::map<std::string, std::set<long long>> worker_group_to_ports_;
+};
+
+// ClusterPortRegistry (lines 349-364): the rendezvous ports of every node, shared by the pools of one cluster.
+class ClusterPortRegistry {
+public:
+    // register_port (lines 353-354). Creates the node's entry, as the defaultdict does.
+    void register_port(const std::string& node_id, const std::string& owned_worker_group_id, long long port);
+    // clear_port (lines 356-358): does nothing for a node without an entry.
+    void clear_port(const std::string& node_id, const std::string& owned_worker_group_id);
+    // get_used_ports_for_node (lines 360-364): an empty set for a node without an entry (no entry is created).
+    std::set<long long> get_used_ports_for_node(const std::string& node_id) const;
+
+    // The per-node registries, by node id (diagnostics and tests).
+    const std::map<std::string, NodePortRegistry>& nodes() const { return port_registry_; }
+
+private:
+    std::map<std::string, NodePortRegistry> port_registry_;
+};
+
 // The scheduling part of ActorPool. See the header comment for the boundary.
 class ActorPool {
 public:
@@ -342,6 +420,11 @@ public:
 
     const std::string& name() const { return name_; }
     std::size_t slots_per_actor() const { return slots_per_actor_; }
+
+    // The cluster port registry (_cluster_port_registry, line 446). A pool starts with its own registry; pools of
+    // one cluster share one by passing the same pointer. Only SPMD pools use it.
+    void set_cluster_port_registry(std::shared_ptr<ClusterPortRegistry> registry);
+    const ClusterPortRegistry& cluster_port_registry() const { return *cluster_port_registry_; }
 
     // Lines 543-586.
     std::size_t num_used_slots() const;
@@ -407,11 +490,22 @@ public:
     // add_actor_to_create (lines 630-631). The group is created by the next update (adjust_actors).
     void add_actor_to_create(const WorkerGroupSpec& spec);
 
-    // _add_worker_group (lines 779-805), non-SPMD: starts one actor per spec actor on the group's allocation
-    // node, through create_actor_for_worker_group. The actors are pending until update moves them to ready.
-    // Throws std::invalid_argument for an empty group or a duplicate id, and std::logic_error when the group
-    // does not have exactly one allocation (upstream's assert, line 803).
+    // _add_worker_group (lines 779-805). Non-SPMD: starts one actor per spec actor on the group's allocation node,
+    // through create_actor_for_worker_group. Throws std::invalid_argument for an empty group or a duplicate id, and
+    // std::logic_error when the group does not have exactly one allocation (upstream's assert, line 803).
+    // SPMD (params.is_spmd): the group's allocations are split per GPU (split_allocation_per_gpu); the group's
+    // rendezvous is found first (lines 780-781) and each split becomes one actor, with rank = the split's index and
+    // world_size = the number of splits (lines 787-800). The spec gives allocations only: a non-empty actors list
+    // throws std::invalid_argument. An SPMD group with no GPU has no actors (as upstream).
     void add_worker_group(const WorkerGroupSpec& spec);
+
+    // _create_actor_for_worker_group (lines 659-740). Generates the worker id when the spec leaves it empty. The
+    // actor's node and GPU indices are its allocation; the SPMD fields (has_rank, rank, world_size, local_rank,
+    // rendezvous) must be set for an SPMD pool, as add_worker_group sets them. The actor is pending afterwards. A
+    // non-SPMD pool gets CUDA_VISIBLE_DEVICES from the GPU indices (lines 700-703); an SPMD pool does not (line 673).
+    // The replay calls it directly for the allocation with two GPUs that the SPMD split never produces: it throws
+    // std::runtime_error ("exactly one GPU", lines 691-694) after the worker id is made, as upstream does.
+    void create_actor_for_worker_group(const std::string& worker_group_id, ActorSpec* actor);
 
     // The setup-result phases of update (steps 2 and 3): check_pending_node_setup_actors (961-979) and
     // move_pending_actors_to_ready (898-919). Public so that the replay can run them after the runtime has
@@ -484,8 +578,11 @@ private:
     bool has_actor(const std::string& worker_id) const;
     bool has_pending_node_actor(const std::string& node) const;
 
-    // _create_actor_for_worker_group (659-740). Generates the worker id when the spec leaves it empty.
-    void create_actor_for_worker_group(const std::string& worker_group_id, ActorSpec* actor);
+    // _find_rendevous_params_for_worker_group (lines 747-777): the group's first allocation node, the ports the
+    // registry holds for it, a rendezvous from the runtime, and the port registered for the group.
+    NcclRendevousParams find_rendezvous_params_for_worker_group(const WorkerGroupSpec& spec);
+    // The SPMD branch of _add_worker_group (lines 779-800). See add_worker_group.
+    void add_spmd_worker_group(const WorkerGroupSpec& spec);
     // _add_actor_to_waiting_list (807-814).
     void add_actor_to_waiting_list(const PendingActor& actor);
     // _add_node_setup_actor (816-824).
@@ -536,6 +633,7 @@ private:
     long long created_actor_count_;
     double last_actor_restart_time_;
     WorkerGroupObserver* worker_group_observer_;
+    std::shared_ptr<ClusterPortRegistry> cluster_port_registry_;
 };
 
 }  // namespace ray_utils

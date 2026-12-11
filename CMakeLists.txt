@@ -205,6 +205,10 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-actor-pool-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_actor_pool COMMAND curator-cosmos-xenna-actor-pool-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_actor_pool_fixture.txt")
+    add_executable(curator-cosmos-xenna-spmd-tests tests/cosmos_xenna_spmd_test.cc)
+    target_link_libraries(curator-cosmos-xenna-spmd-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_spmd COMMAND curator-cosmos-xenna-spmd-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_spmd_fixture.txt")
     add_executable(curator-cosmos-xenna-stage-worker-tests tests/cosmos_xenna_stage_worker_test.cc)
     target_link_libraries(curator-cosmos-xenna-stage-worker-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_stage_worker COMMAND curator-cosmos-xenna-stage-worker-tests)

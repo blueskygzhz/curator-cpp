@@ -243,6 +243,7 @@ void ReadyActor::clear_last_became_idle_time() { has_idle_time_ = false; }
 WorkerGroup::WorkerGroup(WorkerGroupSpec worker_group_spec, WorkerGroupState initial_state)
     : id_(std::move(worker_group_spec.id)),
       allocation_nodes_(std::move(worker_group_spec.allocation_nodes)),
+      allocation_gpu_indices_(std::move(worker_group_spec.allocation_gpu_indices)),
       actors_(std::move(worker_group_spec.actors)),
       state_(initial_state) {}
 
@@ -250,8 +251,91 @@ WorkerGroupSpec WorkerGroup::spec() const {
     WorkerGroupSpec out;
     out.id = id_;
     out.allocation_nodes = allocation_nodes_;
+    out.allocation_gpu_indices = allocation_gpu_indices_;
     out.actors = actors_;
     return out;
+}
+
+// ---- ActorRuntime defaults (SPMD rendezvous, lines 368-391) -------------------------------------
+
+std::string ActorRuntime::get_node_ip_address(const std::string& node_id) {
+    throw std::runtime_error("this ActorRuntime cannot look up the IP address of node " + node_id);
+}
+
+long long ActorRuntime::pick_unused_port(const std::string& node_id) {
+    throw std::runtime_error("this ActorRuntime cannot pick a port on node " + node_id);
+}
+
+NcclRendevousParams ActorRuntime::pick_rendezvous(const std::string& node_id, const std::set<long long>& used_ports) {
+    // ip = ray.util.get_node_ip_address() (line 386)
+    const std::string ip = get_node_ip_address(node_id);
+    // for _ in range(100): port = portpicker.pick_unused_port() (lines 387-388)
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const long long port = pick_unused_port(node_id);
+        // if port not in already_used_ports: return NcclRendevousParams(...) (lines 389-390)
+        if (used_ports.count(port) == 0) {
+            NcclRendevousParams params;
+            params.master_addr = ip;
+            params.master_port = port;
+            return params;
+        }
+    }
+    // raise RuntimeError(...) (line 391)
+    throw std::runtime_error("Unable to find available port for NCCL rendezvous on node " + node_id);
+}
+
+// ---- NodePortRegistry and ClusterPortRegistry (lines 320-364) -----------------------------------
+
+void NodePortRegistry::register_port(long long port, const std::string& owned_worker_group_id) {
+    // self._port_registry[port] = owned_worker_group_id (line 328)
+    port_registry_[port] = owned_worker_group_id;
+    // self._worker_group_to_ports[owned_worker_group_id].add(port) (lines 329-331)
+    worker_group_to_ports_[owned_worker_group_id].insert(port);
+}
+
+void NodePortRegistry::clear_port(const std::string& owned_worker_group_id) {
+    // ports_to_remove = self._worker_group_to_ports.pop(owned_worker_group_id) (line 336)
+    const std::map<std::string, std::set<long long>>::iterator it = worker_group_to_ports_.find(owned_worker_group_id);
+    if (it == worker_group_to_ports_.end()) {
+        return;
+    }
+    // for port in ports_to_remove: self._port_registry.pop(port, None) (lines 337-338)
+    for (long long port : it->second) {
+        port_registry_.erase(port);
+    }
+    worker_group_to_ports_.erase(it);
+}
+
+std::set<long long> NodePortRegistry::get_used_ports() const {
+    // set(self._port_registry.keys()) (line 342)
+    std::set<long long> out;
+    for (const std::pair<const long long, std::string>& entry : port_registry_) {
+        out.insert(entry.first);
+    }
+    return out;
+}
+
+void ClusterPortRegistry::register_port(const std::string& node_id, const std::string& owned_worker_group_id,
+                                        long long port) {
+    // self._port_registry[node_id].register_port(port, owned_worker_group_id) (line 354); defaultdict creates the entry
+    port_registry_[node_id].register_port(port, owned_worker_group_id);
+}
+
+void ClusterPortRegistry::clear_port(const std::string& node_id, const std::string& owned_worker_group_id) {
+    // if node_id in self._port_registry: ... clear_port (lines 357-358)
+    const std::map<std::string, NodePortRegistry>::iterator it = port_registry_.find(node_id);
+    if (it != port_registry_.end()) {
+        it->second.clear_port(owned_worker_group_id);
+    }
+}
+
+std::set<long long> ClusterPortRegistry::get_used_ports_for_node(const std::string& node_id) const {
+    // if node_id in self._port_registry: return ...get_used_ports() (lines 362-364); else set()
+    const std::map<std::string, NodePortRegistry>::const_iterator it = port_registry_.find(node_id);
+    if (it == port_registry_.end()) {
+        return std::set<long long>();
+    }
+    return it->second.get_used_ports();
 }
 
 // ---- is_significant_job_failure (lines 242-289) -------------------------------------------------
@@ -297,9 +381,18 @@ ActorPool::ActorPool(std::string pool_name, std::size_t slot_count, std::size_t 
       num_actors_failed_to_start_(0),
       created_actor_count_(0),
       last_actor_restart_time_(0.0),
-      worker_group_observer_(nullptr) {
+      worker_group_observer_(nullptr),
+      cluster_port_registry_(std::make_shared<ClusterPortRegistry>()) {
     // self._last_actor_restart_time = time.time() (line 497)
     last_actor_restart_time_ = now();
+}
+
+void ActorPool::set_cluster_port_registry(std::shared_ptr<ClusterPortRegistry> registry) {
+    // upstream always has a registry (the constructor argument, line 446)
+    if (!registry) {
+        throw std::invalid_argument("cluster port registry must not be null");
+    }
+    cluster_port_registry_ = std::move(registry);
 }
 
 std::size_t ActorPool::num_used_slots() const {
@@ -408,6 +501,10 @@ void ActorPool::add_actor_to_create(const WorkerGroupSpec& spec) {
 }
 
 void ActorPool::add_worker_group(const WorkerGroupSpec& spec) {
+    if (params_.is_spmd) {
+        add_spmd_worker_group(spec);
+        return;
+    }
     // _add_worker_group (lines 779-805), non-SPMD.
     if (spec.actors.empty()) {
         throw std::invalid_argument("worker group has no actors");
@@ -442,18 +539,108 @@ void ActorPool::add_worker_group(const WorkerGroupSpec& spec) {
     worker_groups_.emplace_back(created, WorkerGroupState::kWaitingForSetup);
 }
 
+NcclRendevousParams ActorPool::find_rendezvous_params_for_worker_group(const WorkerGroupSpec& spec) {
+    // _find_rendevous_params_for_worker_group (lines 747-777). node_id = worker.allocations[0].node (line 766).
+    if (spec.allocation_nodes.empty()) {
+        throw std::logic_error("list index out of range");  // IndexError upstream (line 766)
+    }
+    const std::string node_id = spec.allocation_nodes.front();
+    // already_used_ports_for_this_node (lines 767-768)
+    const std::set<long long> already_used = cluster_port_registry_->get_used_ports_for_node(node_id);
+    // ray.get(_get_rendevous_params_for_node.remote(node_id, already_used)) (lines 769-775)
+    const NcclRendevousParams params = runtime_.pick_rendezvous(node_id, already_used);
+    // self._cluster_port_registry.register_port(node_id, worker.id, rendevous_params.master_port) (line 776)
+    cluster_port_registry_->register_port(node_id, spec.id, params.master_port);
+    return params;
+}
+
+void ActorPool::add_spmd_worker_group(const WorkerGroupSpec& spec) {
+    // _add_worker_group (lines 779-805), SPMD. The pool's own checks first (see add_worker_group).
+    if (!spec.actors.empty()) {
+        throw std::invalid_argument("SPMD worker group takes its allocations, not actors");
+    }
+    if (find_worker_group(spec.id) != nullptr) {
+        throw std::invalid_argument("worker group already exists: " + spec.id);
+    }
+    if (!spec.allocation_gpu_indices.empty() && spec.allocation_gpu_indices.size() != spec.allocation_nodes.size()) {
+        throw std::logic_error("allocation_gpu_indices must have one entry per allocation node");
+    }
+    // rendevous_params = self._find_rendevous_params_for_worker_group(worker) (lines 780-781)
+    const NcclRendevousParams rendezvous = find_rendezvous_params_for_worker_group(spec);
+    // self._allocator.add_worker(worker) (line 787), before the actors are created
+    if (worker_group_observer_ != nullptr) {
+        worker_group_observer_->on_worker_group_added(spec);
+    }
+    // splits = worker.split_allocation_per_gpu() (line 790): one (allocation, GPU) per GPU, allocations in order
+    // (WorkerGroup::split_allocation_per_gpu, scheduling/resources.cc). The index of a split is its rank and the
+    // number of splits is the world size (lines 791-800).
+    struct Split {
+        std::string node;
+        std::size_t gpu_index;
+    };
+    std::vector<Split> splits;
+    if (!spec.allocation_gpu_indices.empty()) {  // no GPU placement: no splits, as upstream's split of no GPUs
+        for (std::size_t i = 0; i < spec.allocation_nodes.size(); ++i) {
+            for (std::size_t gpu : spec.allocation_gpu_indices[i]) {
+                Split split;
+                split.node = spec.allocation_nodes[i];
+                split.gpu_index = gpu;
+                splits.push_back(split);
+            }
+        }
+    }
+    WorkerGroupSpec created;
+    created.id = spec.id;
+    created.allocation_nodes = spec.allocation_nodes;
+    created.allocation_gpu_indices = spec.allocation_gpu_indices;
+    const long long world_size = static_cast<long long>(splits.size());
+    for (std::size_t idx = 0; idx < splits.size(); ++idx) {
+        ActorSpec actor;
+        actor.node = splits[idx].node;
+        actor.gpu_indices = std::vector<std::size_t>(1, splits[idx].gpu_index);
+        actor.has_rank = true;
+        actor.rank = static_cast<long long>(idx);
+        actor.world_size = world_size;
+        actor.has_rendezvous = true;
+        actor.rendezvous = rendezvous;
+        // _create_actor_for_worker_group(worker_group, allocation, idx, len(splits)) (line 800)
+        create_actor_for_worker_group(created.id, &actor);
+        created.actors.push_back(actor);
+    }
+    // self._worker_groups[worker_group.worker_group.id] = worker_group (line 805)
+    worker_groups_.emplace_back(created, WorkerGroupState::kWaitingForSetup);
+}
+
 void ActorPool::create_actor_for_worker_group(const std::string& worker_group_id, ActorSpec* actor) {
-    // _create_actor_for_worker_group (lines 659-740), non-SPMD: the actor id (_make_actor_id, lines 742-745),
-    // the StageWorker actor on the node (lines 716-727), then the state for the node's setup (lines 730-740).
+    // _create_actor_for_worker_group (lines 659-740): the actor id (_make_actor_id, lines 742-745), the environment
+    // (lines 672-707), the StageWorker actor on the node (lines 716-727), then the state for the node's setup
+    // (lines 730-740).
     if (actor->worker_id.empty()) {
         actor->worker_id = make_actor_id();
     }
-    // _create_actor_for_worker_group lines 672-707, non-SPMD (should_set_cuda_visible_devices = modify and not spmd,
-    // line 673). CUDA_VISIBLE_DEVICES is the allocation's GPU indices, sorted and deduplicated, comma-separated
-    // (lines 700-703); an actor with no GPU gets "". The stage's runtime_env env_vars override these (line 705),
-    // which RayActorRuntime applies when it builds the actor's runtime env.
     std::map<std::string, std::string> env_vars;
-    if (params_.modify_cuda_visible_devices_env_var) {
+    if (params_.is_spmd) {
+        // metadata.local_rank = allocation_public.gpus[0].index (line 686). Upstream's IndexError for no GPU.
+        if (actor->gpu_indices.empty()) {
+            throw std::logic_error("list index out of range");
+        }
+        actor->local_rank = static_cast<long long>(actor->gpu_indices.front());
+        // metadata.rank = index; metadata.world_size = world_size; metadata.rendevous_params (lines 687-690).
+        if (!actor->has_rank || !actor->has_rendezvous) {
+            throw std::logic_error("SPMD actor needs a rank and a rendezvous");  // AssertionError/AttributeError
+        }
+        actor->is_primary = actor->rank == 0;  // line 1283: rank 0 is the primary
+        // if len(allocation.gpus) != 1: raise RuntimeError (lines 691-694)
+        if (actor->gpu_indices.size() != 1) {
+            throw std::runtime_error("SPMD actor pool should have exactly one GPU allocation per actor, but got " +
+                                     std::to_string(actor->gpu_indices.size()) + " GPU allocations");
+        }
+    }
+    // CUDA_VISIBLE_DEVICES (lines 672-703): should_set_cuda_visible_devices = modify and not spmd (line 673). It is the
+    // allocation's GPU indices, sorted and deduplicated, comma-separated (lines 700-703); an actor with no GPU gets "".
+    // The SPMD stages leave CUDA_VISIBLE_DEVICES alone (line 698). The stage's runtime_env env_vars override these
+    // (line 705), which RayActorRuntime applies when it builds the actor's runtime env.
+    if (params_.modify_cuda_visible_devices_env_var && !params_.is_spmd) {
         const std::set<std::size_t> indices(actor->gpu_indices.begin(), actor->gpu_indices.end());
         std::string visible;
         for (const std::size_t index : indices) {
@@ -463,6 +650,19 @@ void ActorPool::create_actor_for_worker_group(const std::string& worker_group_id
             visible += std::to_string(index);
         }
         env_vars["CUDA_VISIBLE_DEVICES"] = visible;
+    }
+    if (params_.is_spmd) {
+        // env_vars.update(metadata.distributed_execution_params.to_env_var_dict()) (lines 704-707)
+        pipelines::private_::DistributedExecutionParams distributed;
+        distributed.rank = actor->rank;
+        distributed.world_size = actor->world_size;
+        distributed.local_rank = actor->local_rank;
+        distributed.master_addr = actor->rendezvous.master_addr;
+        distributed.master_port = actor->rendezvous.master_port;
+        for (const std::pair<std::string, std::string>& entry :
+             pipelines::private_::distributed_execution_params_to_env(distributed)) {
+            env_vars[entry.first] = entry.second;
+        }
     }
     const ActorHandle handle = runtime_.create_actor_with_env(actor->worker_id, actor->node, env_vars);
     PendingActor pending;
@@ -737,7 +937,10 @@ void ActorPool::check_pending_node_setup_actors() {
 }
 
 void ActorPool::maybe_restart_long_running_actor() {
-    // lines 981-1023. Disabled when worker_max_lifetime_m is 0 (lines 990-991).
+    // lines 981-1023. Disabled for SPMD pools (lines 987-989), and when worker_max_lifetime_m is 0 (lines 990-991).
+    if (params_.is_spmd) {
+        return;
+    }
     if (params_.worker_max_lifetime_m == 0) {
         return;
     }
@@ -857,14 +1060,14 @@ void ActorPool::maybe_resize_num_slots_per_actor() {
 }
 
 WorkerGroupSpec ActorPool::delete_worker_group(const std::string& worker_group_id) {
-    // _delete_worker_group (lines 1102-1114). The port registry is not ported; the allocator call is reported to the
-    // observer (line 1108).
+    // _delete_worker_group (lines 1102-1114). The allocator call is reported to the observer (line 1108).
     WorkerGroup* group = find_worker_group(worker_group_id);
     if (group == nullptr) {
         throw std::invalid_argument("unknown worker group: " + worker_group_id);
     }
     // self._worker_groups.pop(worker_group_id) (line 1104)
     const WorkerGroupSpec spec = group->spec();
+    const std::string primary_node = group->has_primary_node_id() ? group->primary_node_id() : std::string();
     for (std::size_t i = 0; i < worker_groups_.size(); ++i) {
         if (worker_groups_[i].id() == worker_group_id) {
             worker_groups_.erase(worker_groups_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -874,6 +1077,10 @@ WorkerGroupSpec ActorPool::delete_worker_group(const std::string& worker_group_i
     // self._allocator.remove_worker(worker_group.worker_group.id) (line 1108)
     if (worker_group_observer_ != nullptr) {
         worker_group_observer_->on_worker_group_removed(worker_group_id);
+    }
+    // SPMD: self._cluster_port_registry.clear_port(worker_group.primary_node_id, worker_group_id) (lines 1109-1110)
+    if (params_.is_spmd) {
+        cluster_port_registry_->clear_port(primary_node, worker_group_id);
     }
     // for actor_id in worker_group.actors: self._delete_actor(actor_id) (lines 1112-1113)
     for (const ActorSpec& actor : spec.actors) {
