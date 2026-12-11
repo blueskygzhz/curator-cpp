@@ -150,6 +150,8 @@ std::string code_search_path() {
 int main(int argc, char** argv) {
     curator::RayExecutorOptions options;
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
+    bool allow_gpu = false;   // --allow-gpu: GPU stages may run (off by default; see check_accelerator_gate)
+    bool allow_spmd = false;  // --allow-spmd: SPMD stages may run (off by default)
     std::string executor, worker_cpus, dashboard, actor_death;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -170,6 +172,8 @@ int main(int argc, char** argv) {
             else if (arg == "--stall-timeout-s") stall_timeout = value("--stall-timeout-s");
             else if (arg == "--cluster-gpus") cluster_gpus = value("--cluster-gpus");
             else if (arg == "--executor") executor = value("--executor");
+            else if (arg == "--allow-gpu") allow_gpu = true;
+            else if (arg == "--allow-spmd") allow_spmd = true;
             else if (arg == "--actor-death") actor_death = value("--actor-death");
             else if (arg == "--execution-mode") options.execution_mode = value("--execution-mode");
             else if (arg == "--worker-cpus") worker_cpus = value("--worker-cpus");
@@ -188,7 +192,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: curator-ray-api --input-dir DIR --output-dir DIR --pipeline FILE "
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
-                "[--executor loop|pools] [--actor-death fail|retry] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
+                "[--executor loop|pools] [--actor-death fail|retry] [--allow-gpu] [--allow-spmd] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
                 "[--ray-address HOST:PORT] [--dashboard URL] [--executor-config JSON_FILE] "
                 "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
         }
@@ -252,6 +256,7 @@ int main(int argc, char** argv) {
         const curator::PipelineDescription description =
             curator::read_pipeline_description(pipeline_path);
         std::vector<curator::StagePlan> plans = curator::plan_stages(description.stages, options.node_count);
+        curator::check_accelerator_gate(plans, allow_gpu, allow_spmd);
 
         // The loop schedules on the cluster's real nodes, read from the dashboard, unless a virtual topology is declared
         // with --num-nodes, --cluster-cpus or --cluster-gpus (then the nodes are virtual, see ray.h). With real nodes each

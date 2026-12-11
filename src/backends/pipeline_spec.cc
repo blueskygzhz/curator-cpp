@@ -270,6 +270,22 @@ std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long lon
     return plans;
 }
 
+void check_accelerator_gate(const std::vector<StagePlan>& plans, bool allow_gpu, bool allow_spmd) {
+    for (const StagePlan& plan : plans) {
+        if (plan.barrier) {
+            continue;
+        }
+        if (plan.resources.is_spmd && !allow_spmd) {
+            throw std::invalid_argument("stage " + plan.name +
+                                        " is an SPMD stage: SPMD is off by default; pass --allow-spmd to run it");
+        }
+        if (plan.resources.gpus > 0 && !allow_gpu) {
+            throw std::invalid_argument("stage " + plan.name +
+                                        " requests GPUs: GPU stages are off by default; pass --allow-gpu to run them");
+        }
+    }
+}
+
 // The eight Optional StageSpec fields, with the pipeline-config fallback upstream's
 // StageSpec.override_with_pipeline_params applies. cosmos_xenna's PipelineConfig defaults are
 // num_setup_attempts_python=1, num_run_attempts_python=1, the two failure flags false,

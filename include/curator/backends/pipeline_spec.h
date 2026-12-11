@@ -121,6 +121,11 @@ struct StagePlan {
 // worker-sizing conflicts upstream's XennaExecutor.execute() rejects.
 std::vector<StagePlan> plan_stages(const std::vector<StageSpec>& specs, long long node_count);
 
+// Production gate for accelerator stages. A stage that asks for GPUs needs --allow-gpu, and an SPMD stage needs
+// --allow-spmd; both are off by default, so a run refuses them before any actor is created. A barrier stage starts
+// no pool and takes no GPU, so it is never refused here. Throws std::invalid_argument naming the stage and the flag.
+void check_accelerator_gate(const std::vector<StagePlan>& plans, bool allow_gpu, bool allow_spmd);
+
 // Effective per-stage value: the spec's own knob when set, else the pipeline default (upstream
 // StageSpec.override_with_pipeline_params fills the None fields from PipelineConfig).
 long long stage_num_setup_attempts(const StagePlan& plan, const PipelineOptions& options);

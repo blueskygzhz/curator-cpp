@@ -787,6 +787,44 @@ void check_declared_resources() {
           "unknown keys are still rejected");
 }
 
+// The production gate for accelerator stages (check_accelerator_gate): GPU and SPMD stages are refused unless
+// --allow-gpu / --allow-spmd is given, a barrier takes no GPU so it is never refused, and CPU stages pass.
+void check_accelerator_gate() {
+    const auto plan_of = [](const std::string& config) {
+        const std::vector<curator::StageSpec> specs = curator::parse_pipeline_description(
+            "{\"stages\": [{\"class\": \"TextLengthFilter\", \"config\": " + config + "}]}").stages;
+        return curator::plan_stages(specs, 1);
+    };
+    const std::vector<curator::StagePlan> cpu = plan_of("{\"min_length\": 1}");
+    check(!throws_invalid_argument([&] { curator::check_accelerator_gate(cpu, false, false); }),
+          "a CPU stage must pass the gate without any flag");
+
+    const std::vector<curator::StagePlan> gpu = plan_of("{\"min_length\": 1, \"gpus\": 1}");
+    check(throws_invalid_argument([&] { curator::check_accelerator_gate(gpu, false, false); }),
+          "a GPU stage must be refused by default");
+    check(!throws_invalid_argument([&] { curator::check_accelerator_gate(gpu, true, false); }),
+          "--allow-gpu must let a GPU stage through");
+    check(throws_invalid_argument([&] { curator::check_accelerator_gate(gpu, false, true); }),
+          "--allow-spmd alone must not let a GPU stage through");
+
+    const std::vector<curator::StagePlan> spmd =
+        plan_of("{\"min_length\": 1, \"gpus\": 2, \"is_spmd\": true}");
+    check(throws_invalid_argument([&] { curator::check_accelerator_gate(spmd, true, false); }),
+          "an SPMD stage must be refused without --allow-spmd");
+    check(!throws_invalid_argument([&] { curator::check_accelerator_gate(spmd, true, true); }),
+          "both flags must let an SPMD stage through");
+
+    const std::vector<curator::StagePlan> barrier = [] {
+        const std::vector<curator::StageSpec> specs = curator::parse_pipeline_description(
+            "{\"stages\": [{\"class\": \"ExactDuplicates\", \"config\": {\"gpus\": 1}}]}").stages;
+        return curator::plan_stages(specs, 1);
+    }();
+    check(barrier.size() == 1 && barrier[0].barrier,
+          "the barrier fixture must be a barrier stage");
+    check(!throws_invalid_argument([&] { curator::check_accelerator_gate(barrier, false, false); }),
+          "a barrier stage takes no GPU and must not be refused");
+}
+
 int main() {
     try {
         check_registered_names();
@@ -807,6 +845,7 @@ int main() {
         check_jsonl_reader();
         check_filter();
         check_declared_resources();
+        check_accelerator_gate();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
