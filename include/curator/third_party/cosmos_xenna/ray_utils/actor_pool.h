@@ -425,6 +425,8 @@ public:
     // one cluster share one by passing the same pointer. Only SPMD pools use it.
     void set_cluster_port_registry(std::shared_ptr<ClusterPortRegistry> registry);
     const ClusterPortRegistry& cluster_port_registry() const { return *cluster_port_registry_; }
+    // params.is_spmd (actor_pool.py line 473): the pool makes one actor per GPU of each worker group.
+    bool is_spmd() const { return params_.is_spmd; }
 
     // Lines 543-586.
     std::size_t num_used_slots() const;

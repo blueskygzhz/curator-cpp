@@ -7,7 +7,9 @@
 // guarantees byte-parity on, and libray_api's msgpack serializer cannot carry a DocumentBatch.
 
 #include "stage_actor.h"
+#include "rendezvous_port.h"
 
+#include "curator/backends/rendezvous.h"
 #include "curator/backends/utils.h"
 #include "curator/stages/base.h"
 #include "curator/stages/detail/fragments.h"
@@ -17,13 +19,24 @@
 
 #include <ray/api.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <memory>
+#include <set>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -168,4 +181,45 @@ std::string StageActor::ProcessBatch(std::string batch_jsonl) {
     }
 }
 
+namespace {
+
+// The number of picks of _get_rendevous_params_for_node (actor_pool.py line 387).
+constexpr int kRendezvousPicks = 100;
+
+// A TCP port the OS reports as free: bind to port 0 and read back the port chosen for the socket (portpicker's
+// pick_unused_port). The port stays free only until the socket is closed, as with upstream.
+long long os_free_tcp_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        throw std::runtime_error(std::string("cannot create a socket to pick a rendezvous port: ") +
+                                 std::strerror(errno));
+    }
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const std::string reason = std::strerror(errno);
+        ::close(fd);
+        throw std::runtime_error("cannot bind a socket to pick a rendezvous port: " + reason);
+    }
+    socklen_t length = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &length) != 0) {
+        const std::string reason = std::strerror(errno);
+        ::close(fd);
+        throw std::runtime_error("cannot read the picked rendezvous port: " + reason);
+    }
+    ::close(fd);
+    return static_cast<long long>(ntohs(addr.sin_port));
+}
+
+}  // namespace
+
+long long PickRendezvousPort(std::vector<long long> used_ports) {
+    const std::set<long long> used(used_ports.begin(), used_ports.end());
+    return curator::choose_rendezvous_port(os_free_tcp_port, used, kRendezvousPicks);
+}
+
+RAY_REMOTE(PickRendezvousPort);
 RAY_REMOTE(StageActor::FactoryCreate, &StageActor::Init, &StageActor::ProcessBatch);

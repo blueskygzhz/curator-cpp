@@ -4,6 +4,7 @@
 #include "ray_actor_runtime.h"
 
 #include "cluster_cpus.h"
+#include "rendezvous_port.h"
 
 #include "curator/backends/pipeline_spec.h"
 #include "curator/third_party/cosmos_xenna/pipelines/private/streaming_loop.h"
@@ -24,6 +25,7 @@ namespace curator {
 namespace {
 
 using cosmos_xenna::ray_utils::ActorHandle;
+using cosmos_xenna::ray_utils::NcclRendevousParams;
 using cosmos_xenna::ray_utils::ObjectHandle;
 using cosmos_xenna::ray_utils::TaskResult;
 using cosmos_xenna::ray_utils::TaskResultMetadata;
@@ -134,10 +136,12 @@ ray::ActorHandle<StageActor> RayActorRuntime::spawn(std::size_t stage, const std
     if (spec.max_concurrency > 1) {
         creator.SetMaxConcurrency(static_cast<int>(spec.max_concurrency));
     }
-    // The stage's resources are the actor's, as in the actor-pool path and the scheduler's accounting.
+    // The stage's resources are the actor's, as in the actor-pool path and the scheduler's accounting. An SPMD actor is
+    // one rank with one GPU, whatever the stage's GPUs per worker group are (actor_pool.py 686-694: one GPU per actor).
     creator.SetResource("CPU", spec.cpus);
-    if (spec.gpus > 0) {
-        creator.SetResource("GPU", spec.gpus);
+    const double gpus = spec.is_spmd ? 1.0 : spec.gpus;
+    if (gpus > 0) {
+        creator.SetResource("GPU", gpus);
     }
     if (pinned) {
         // upstream actor_pool.py 716-727 (NodeAffinitySchedulingStrategy(node_id, soft=False)): the node's own resource
@@ -177,6 +181,24 @@ ActorHandle RayActorRuntime::create_actor_with_env(const std::string& worker_id,
         throw std::logic_error("actor " + worker_id + " already exists");
     }
     const std::size_t stage = stage_of_worker(worker_id);
+    if (stages_[stage].is_spmd) {
+        // An SPMD actor's rank and rendezvous name real nodes: the driver refuses virtual nodes before the run (ray.cc).
+        if (cluster_nodes_.empty()) {
+            throw std::runtime_error(stages_[stage].pool_name +
+                                     " is an SPMD stage, which needs the cluster's real nodes (the virtual nodes given by "
+                                     "--num-nodes, --cluster-cpus or --cluster-gpus cannot place its rendezvous)");
+        }
+        // The pool sets the rendezvous variables of an SPMD actor (actor_pool.py 704-707) and never CUDA_VISIBLE_DEVICES
+        // (line 673): the actor sees the GPUs Ray leaves visible, as torchrun's do.
+        for (const char* key : {"RANK", "WORLD_SIZE", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT"}) {
+            if (env_vars.count(key) == 0) {
+                throw std::logic_error("SPMD actor " + worker_id + " has no " + key + " environment variable");
+            }
+        }
+        if (env_vars.count("CUDA_VISIBLE_DEVICES") != 0) {
+            throw std::logic_error("SPMD actor " + worker_id + " was given CUDA_VISIBLE_DEVICES by the pool");
+        }
+    }
     if (cluster_nodes_.empty() && !node.empty() && !node_note_printed_) {
         // Virtual nodes: the node names are not Ray nodes, so Ray places the actor (the driver refuses GPU stages here).
         node_note_printed_ = true;
@@ -195,6 +217,45 @@ ActorHandle RayActorRuntime::create_actor_with_env(const std::string& worker_id,
     actor_workers_[handle] = worker_id;
     counters_[stage].actors_created += 1;
     return handle;
+}
+
+NcclRendevousParams RayActorRuntime::pick_rendezvous(const std::string& node_id,
+                                                     const std::set<long long>& used_ports) {
+    if (cluster_nodes_.empty()) {
+        throw std::runtime_error("cannot pick an SPMD rendezvous port on node " + node_id +
+                                 ": the cluster nodes are virtual, so no Ray node can run the pick");
+    }
+    // The pin proves the node is a Ray node and names its node:<ip> resource (throws otherwise, see node_pin_for).
+    const NodePin pin = node_pin_for(cluster_nodes_, node_id);
+    std::string ip;
+    for (const ClusterNode& node : cluster_nodes_) {
+        if (node.node_id == node_id) {
+            ip = node.ip;
+            break;
+        }
+    }
+    // ray.get(_get_rendevous_params_for_node.options(NodeAffinitySchedulingStrategy(node_id, soft=False)).remote(...))
+    // (actor_pool.py 769-775): the pick runs as a task pinned to the node, and its failure is the failure of the call.
+    const std::vector<long long> used(used_ports.begin(), used_ports.end());
+    long long port = 0;
+    try {
+        ray::ObjectRef<long long> pick =
+            ray::Task(PickRendezvousPort).SetResource(pin.resource, pin.amount).Remote(used);
+        port = *ray::Get(pick);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("cannot pick the SPMD rendezvous port on node " + node_id + ": " +
+                                 printable(error.what()));
+    } catch (...) {
+        throw std::runtime_error("cannot pick the SPMD rendezvous port on node " + node_id + ": unknown error");
+    }
+    if (used_ports.count(port) != 0) {
+        throw std::runtime_error("the SPMD rendezvous port " + std::to_string(port) + " on node " + node_id +
+                                 " is already in use");
+    }
+    NcclRendevousParams params;
+    params.master_addr = ip;  // the node's address (ray.util.get_node_ip_address, actor_pool.py line 386)
+    params.master_port = port;
+    return params;
 }
 
 void RayActorRuntime::replace_actor(const std::string& worker_id) {

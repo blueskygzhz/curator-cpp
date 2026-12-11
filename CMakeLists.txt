@@ -14,6 +14,7 @@ add_library(curator STATIC
     src/backends/job_partition.cc
     src/backends/ray_package.cc
     src/backends/pipeline_spec.cc
+    src/backends/rendezvous.cc
     src/backends/ray_actor_pool/executor.cc
     src/backends/ray_actor_pool/utils.cc
     src/backends/ray_data/diagnostics.cc
@@ -209,6 +210,12 @@ if(BUILD_TESTING)
     target_link_libraries(curator-cosmos-xenna-spmd-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_spmd COMMAND curator-cosmos-xenna-spmd-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cosmos_spmd_fixture.txt")
+    add_executable(curator-rendezvous-port-tests tests/rendezvous_port_test.cc)
+    target_link_libraries(curator-rendezvous-port-tests PRIVATE curator::curator)
+    add_test(NAME curator.rendezvous_port COMMAND curator-rendezvous-port-tests)
+    add_executable(curator-cosmos-xenna-spmd-loop-tests tests/cosmos_xenna_spmd_loop_test.cc)
+    target_link_libraries(curator-cosmos-xenna-spmd-loop-tests PRIVATE curator::curator)
+    add_test(NAME curator.cosmos_xenna_spmd_loop COMMAND curator-cosmos-xenna-spmd-loop-tests)
     add_executable(curator-cosmos-xenna-stage-worker-tests tests/cosmos_xenna_stage_worker_test.cc)
     target_link_libraries(curator-cosmos-xenna-stage-worker-tests PRIVATE curator::curator)
     add_test(NAME curator.cosmos_xenna_stage_worker COMMAND curator-cosmos-xenna-stage-worker-tests)

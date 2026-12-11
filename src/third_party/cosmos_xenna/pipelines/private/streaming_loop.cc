@@ -171,6 +171,10 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
     std::vector<std::unique_ptr<ray_utils::ActorPool>> pools;
     std::vector<std::unique_ptr<LoopPool>> loop_pools;
     std::vector<const ray_utils::ActorPool*> pool_views;
+    // One cluster port registry for the run, shared by the pools (streaming.py line 603): rendezvous ports of SPMD
+    // groups on one node do not collide across stages.
+    const std::shared_ptr<ray_utils::ClusterPortRegistry> port_registry =
+        std::make_shared<ray_utils::ClusterPortRegistry>();
     for (std::size_t idx = 0; idx < num_stages; ++idx) {
         const PipelineStageSpec& stage = pipeline_spec.stages[idx];
         if (!stage.spec.has_slots_per_actor) {
@@ -185,6 +189,7 @@ PipelineResult run_pipeline(const LoopPipelineSpec& spec, const scheduling::Clus
         pools.emplace_back(new ray_utils::ActorPool(
             stage_params.name, static_cast<std::size_t>(stage.spec.slots_per_actor),
             static_cast<std::size_t>(stage.stage_batch_size), pool_params, runtime, clock));
+        pools.back()->set_cluster_port_registry(port_registry);
         loop_pools.emplace_back(new LoopPool(*pools.back(), allocator));
         pool_views.push_back(pools.back().get());
     }

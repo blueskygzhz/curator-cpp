@@ -155,8 +155,26 @@ ray start --head --port 6379
 
 - GPU 索引来自 dashboard 顶层 `gpus` 列表（reporter 报告的物理 GPU），不是上游的 pynvml 结果（上游按节点的 `CUDA_VISIBLE_DEVICES` 过滤、并使用 GPU UUID）。若节点的 `CUDA_VISIBLE_DEVICES` 选择了部分 GPU，索引与 Ray 的 GPU 资源可能不对应（未验证）。没有 `gpus` 列表时假定 `0..n-1`（未读取）。
 - GPU 型号与 UUID 不读取：节点的 GPU 以随机 UUID 建模（`scheduling::Uuid::new_v4()`），dashboard 的 GPU 名称与 UUID 未用于调度。
-- SPMD 阶段未移植：`actor_pool.cc` 只实现非 SPMD 的 actor 创建（上游 `_create_actor_for_worker_group` 的 `is_spmd` 分支、rendezvous 环境变量与每 actor 一块 GPU 的约束都不在 C++ 中）。
+- SPMD 阶段见下一节。
 - 尚无在 GPU 集群上的运行验证：`tools/acceptance/check.py` 的 `gpu.loop` 仍为 OPEN。
+
+**SPMD 阶段（loop）：支持范围与未验证点**：阶段的 `resources.is_spmd`（`curator::Resources::is_spmd`，默认 false）为真时走 SPMD 路径。代码与单元检查（`curator.cosmos_xenna_spmd_loop`、`curator.rendezvous_port`）覆盖的范围：
+
+- 形状：`loop_pool.cc` 的 `stage_pool_params` 把 `is_spmd` 写入 PoolParams（上游 `actor_pool.py` 473 行）。
+- 每个 worker group 按 GPU 切分，每 GPU 一个 actor：rank 为切分序号，world size 为切分数，local rank 为该 GPU 的索引（`actor_pool.cc` 的 `add_spmd_worker_group` 与 `create_actor_for_worker_group`，上游 779-805、659-740 行）。
+- rendezvous：每组在第一个分配节点上选端口（`RayActorRuntime::pick_rendezvous`，远程函数 `PickRendezvousPort`，`src/ray_api/ray_worker.cc`；与上游 368-391 行一致，100 次取样，全部被占用则报错）。地址为该节点的 IP（驱动读取的节点列表）。一次运行内的所有 pool 共享一个端口注册表（上游 `streaming.py` 603 行、`batch.py` 95 行）。
+- 环境变量：`RANK`、`WORLD_SIZE`、`LOCAL_RANK`、`MASTER_ADDR`、`MASTER_PORT`，键名与顺序同上游 `to_env_var_dict()`。不设置 `CUDA_VISIBLE_DEVICES`（上游 673 行）。每个 SPMD actor 请求 1 个 GPU，并钉在其切分的节点上（`node:<ip>`）。
+- 只在真实节点上运行：虚拟节点（`--num-nodes`、`--cluster-cpus` 或 `--cluster-gpus`）启动前以退出码 2 拒绝（与 GPU 阶段相同的规则）。`--executor pools` 拒绝 SPMD 阶段（旧路径没有 rendezvous 与 rank）。
+
+未验证的点（代码对齐，没有在集群或 GPU 上运行）：
+
+- `PickRendezvousPort` 远程函数与它的 `node:<ip>` 钉住没有在集群上运行。端口由节点 OS 的临时绑定给出，与上游 portpicker 一样，在关闭套接字到 actor 绑定之间存在被占用的竞争。pick 任务按 Ray 默认占 1 CPU（C++ API 不能请求 0）；若节点的 CPU 全被 actor 占用，pick 会等待。上游 actor 为 `num_cpus=0`，这里的 actor 占用其阶段的 CPU，因此这一点与上游不等价。
+- SPMD 上的工作窃取与 actor 重启未覆盖：上游对 SPMD 禁用长生命周期重启（`actor_pool.py` 988-989 行，已移植，有单元检查），工作窃取路径没有在 SPMD 组上测试。
+- `--actor-death retry` 在 SPMD 组上的行为未验证（替换 actor 的 rank 与 rendezvous 未验证）。
+- 没有阶段声明 `is_spmd`：C++ 阶段的 `resources()` 可以返回它，驱动与 NeMo Curator 的 adapter（`upstream/nemo_curator/backends/xenna/adapter.py` 只传 cpus 与 gpus）都不设置。因此 SPMD 目前只能由 C++ 阶段触发。
+- barrier 阶段的 SPMD 组未覆盖。
+- vLLM 等上层 SPMD 框架未测试。本实现只提供环境变量与 rendezvous，不启动 torchrun 类的进程。
+- CUDA 可见性：驱动为 job 设置 `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1`，因此 Ray 不为 SPMD actor 设置 `CUDA_VISIBLE_DEVICES`，每个 actor 看到其节点的全部 GPU，与上游（torchrun 行为）相同。这一点没有在 GPU 硬件上验证。
 
 **actor 死亡（`--actor-death`，默认 `fail`，与上游一致）**：loop 中某个阶段的 actor 在调用中途死亡（被 kill、OOM 等）时：
 

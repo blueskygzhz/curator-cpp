@@ -143,6 +143,9 @@ streaming::PipelineResult run_pipeline(const BatchPipelineSpec& spec,
     std::vector<std::unique_ptr<streaming::LoopPool>> loop_pools;
     std::vector<const ray_utils::ActorPool*> pool_views;
     std::vector<scheduling::WorkerShape> worker_shapes;
+    // One cluster port registry for the run (batch.py line 95), shared by the pools.
+    const std::shared_ptr<ray_utils::ClusterPortRegistry> port_registry =
+        std::make_shared<ray_utils::ClusterPortRegistry>();
     for (std::size_t idx = 0; idx < pipeline_spec.stages.size(); ++idx) {
         const streaming::PipelineStageSpec& stage = pipeline_spec.stages[idx];
         if (!stage.spec.has_slots_per_actor) {
@@ -157,6 +160,7 @@ streaming::PipelineResult run_pipeline(const BatchPipelineSpec& spec,
                                                     static_cast<std::size_t>(stage.spec.slots_per_actor),
                                                     stage.stage_batch_size,
                                                     streaming::stage_pool_params(config, stage), runtime, clock));
+        pools.back()->set_cluster_port_registry(port_registry);
         loop_pools.emplace_back(new streaming::LoopPool(*pools.back(), allocator));
         pool_views.push_back(pools.back().get());
     }

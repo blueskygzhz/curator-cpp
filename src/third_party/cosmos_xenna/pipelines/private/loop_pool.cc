@@ -29,6 +29,9 @@ ray_utils::PoolParams stage_pool_params(const private_::PipelineConfig& config, 
     // that needs GPUs always sets CUDA_VISIBLE_DEVICES, a CPU stage follows clear_cuda_visible_devices_on_cpu_actors.
     pool_params.modify_cuda_visible_devices_env_var =
         utils::float_gt(stage.required_resources.gpus, 0.0) ? true : config.clear_cuda_visible_devices_on_cpu_actors;
+    // actor_pool.py line 473: self._is_spmd = params.shape.is_spmd(). The stage's shape is built from required_resources
+    // (Resources::to_shape keeps is_spmd), so the flag is the one the shape carries.
+    pool_params.is_spmd = stage.required_resources.is_spmd;
     return pool_params;
 }
 
@@ -58,8 +61,11 @@ void LoopPool::add_actor_to_create(const scheduling::WorkerGroup& worker) {
         }
         spec.allocation_gpu_indices.push_back(gpu_indices);
     }
-    // A non-SPMD group has one actor; its id and node are set when the pool creates it.
-    spec.actors.push_back(ray_utils::ActorSpec());
+    // A non-SPMD group has one actor; its id and node are set when the pool creates it. An SPMD group gives its
+    // allocations only, and the pool makes one actor per GPU (ActorPool::add_worker_group).
+    if (!pool_.is_spmd()) {
+        spec.actors.push_back(ray_utils::ActorSpec());
+    }
     requested_[worker.id] = worker;
     pool_.add_actor_to_create(spec);
 }

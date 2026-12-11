@@ -91,6 +91,7 @@ else()
         target_sources(${target} PRIVATE
             "${CURATOR_ROOT}/src/backends/utils.cc"
             "${CURATOR_ROOT}/src/backends/pipeline_spec.cc"
+            "${CURATOR_ROOT}/src/backends/rendezvous.cc"
             "${CURATOR_ROOT}/src/stages/text/io/jsonl.cc"
             "${CURATOR_ROOT}/src/python_semantics.cc"
             ${CURATOR_RAY_STAGE_SOURCES})

@@ -383,6 +383,13 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     auto last_progress = run_start;
     const auto stall_timeout = std::chrono::duration<double>(options_.stall_timeout_s);
     for (const StagePlan& plan : plans) {
+        if (plan.resources.is_spmd) {
+            // The pools executor has no SPMD rendezvous or per-GPU ranks: it would run the stage as a plain GPU stage.
+            throw std::invalid_argument(plan.name + " is an SPMD stage, which runs on the loop executor only "
+                                        "(the default; drop --executor pools)");
+        }
+    }
+    for (const StagePlan& plan : plans) {
         if (!plan.barrier && plan.resources.gpus > 0 && options_.cluster_gpus <= 0) {
             throw std::invalid_argument(plan.name + " requests " + py_float_repr(plan.resources.gpus) +
                                         " GPUs per worker but --cluster-gpus is not set; declare the GPUs "
@@ -954,11 +961,15 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         if (serving && plan.barrier) {
             throw std::invalid_argument(plan.name + " is a barrier stage: a serving run has no whole input to merge");
         }
-        if (!real_nodes && plan.resources.gpus > 0) {
+        if (!real_nodes && (plan.resources.gpus > 0 || plan.resources.is_spmd)) {
+            // An SPMD stage is refused for the same reason: its rendezvous and the ranks of its actors name the nodes.
             throw std::invalid_argument(
-                plan.name + " needs GPUs, but the loop's nodes are virtual (--num-nodes, --cluster-cpus or --cluster-gpus "
-                            "was given), so its actor cannot be pinned to the node its GPUs are on: run without those "
-                            "options, so the loop reads the cluster's real nodes from the dashboard, or use --executor pools");
+                plan.name + (plan.resources.is_spmd ? " is an SPMD stage" : " needs GPUs") +
+                ", but the loop's nodes are virtual (--num-nodes, --cluster-cpus or --cluster-gpus was given), so its "
+                "actors cannot be pinned to the nodes their GPUs are on" +
+                (plan.resources.is_spmd ? " and its rendezvous cannot name a node" : "") +
+                ": run without those options, so the loop reads the cluster's real nodes from the dashboard, or use "
+                "--executor pools for a non-SPMD stage");
         }
     }
     if (options_.cluster_cpus <= 0 && !real_nodes) {
@@ -1016,8 +1027,8 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         stage.spec.has_max_setup_failure_percentage = plan.has_max_setup_failure_percentage;
         stage.spec.max_setup_failure_percentage = stage_max_setup_failure_percentage(plan, pipeline_);
         stage.stage_batch_size = static_cast<std::size_t>(batch_size);
-        stage.required_resources =
-            scheduling::Resources(static_cast<float>(cpus), static_cast<float>(plan.resources.gpus), false);
+        stage.required_resources = scheduling::Resources(
+            static_cast<float>(cpus), static_cast<float>(plan.resources.gpus), plan.resources.is_spmd);
         pipeline_spec.stages.push_back(stage);
 
         RayStageActorSpec actor;
@@ -1029,6 +1040,8 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         actor.retry_config_json = retry_config_for(plan, pipeline_);
         actor.cpus = cpus;
         actor.gpus = plan.resources.gpus;
+        // An SPMD stage: one actor per GPU of its worker groups, each with one GPU (ray_actor_runtime.h).
+        actor.is_spmd = plan.resources.is_spmd;
         actor.has_runtime_env = actor_runtime_env(env_, plan.runtime_env_json, &actor.runtime_env);
         actor.max_concurrency = slots;
         // A serving input is one call per stage: the input is not cut into batch_size chunks, so its result is one

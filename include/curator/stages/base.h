@@ -19,6 +19,9 @@ struct Resources {
     double cpus = 1.0;
     double gpu_memory_gb = 0.0;
     double gpus = 0.0;
+    // Resources.is_spmd (cosmos-xenna pipelines/private/resources.py 448): the stage runs one actor per GPU as one
+    // SPMD worker group. Defaults to false; the loop reads it into the stage's shape (ray.cc, loop_pool.cc).
+    bool is_spmd = false;
 
     Resources() = default;
     // Mirrors Resources.__post_init__: mutual exclusion plus the memory-to-fraction

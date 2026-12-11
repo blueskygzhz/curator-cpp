@@ -49,6 +49,17 @@
 //     sets RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 for the job (ray.cc init), which upstream requires
 //     (stage_worker.py 380-430 raises without it). The Python "no GPUs visible" check of stage_worker.py has no
 //     counterpart here: the C++ StageActor does not run it.
+//   * SPMD stages (RayStageActorSpec::is_spmd; upstream is_spmd, actor_pool.py 659-707): one actor per GPU of each
+//     worker group, pinned to the node of its split as above, with one GPU (SetResource("GPU", 1)) in place of the
+//     stage's GPUs. The pool's environment is the rendezvous one (RANK, WORLD_SIZE, LOCAL_RANK, MASTER_ADDR,
+//     MASTER_PORT) and no CUDA_VISIBLE_DEVICES, as upstream (line 673); create_actor_with_env checks both. An SPMD
+//     stage needs real nodes: the rendezvous and the ranks name the nodes, so virtual nodes are refused.
+//   * The rendezvous (upstream _get_rendevous_params_for_node, actor_pool.py 368-391): pick_rendezvous runs
+//     PickRendezvousPort (rendezvous_port.h) as a Ray task pinned to the node with the same node:<ip> resource as
+//     the actors. The address is the node's IP from the driver's node list (the C++ Ray API has no IP query).
+//     The task's CPU is the Ray default for a task (1 CPU; the C++ API cannot request 0), where upstream's task
+//     is also 1 CPU; upstream's actors request num_cpus=0 and this port's actors reserve their stage's CPUs, so a
+//     node with every CPU reserved may hold the pick until one is free (not verified on a cluster).
 //   * num_cpus (upstream 716-727 passes num_cpus=0): not aligned. The actor here requests its stage's CPUs as a Ray
 //     resource (SetResource("CPU")), as the scheduler's accounting has always done in this port.
 // Not supported by the Ray C++ API, so not done here: ray.cancel (work stealing is off by default, so the pools
@@ -59,6 +70,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -78,6 +90,8 @@ struct RayStageActorSpec {
     // Resources of one actor (the scheduler's per-worker requirement, the same value).
     double cpus = 1.0;
     double gpus = 0.0;
+    // An SPMD stage (StagePlan resources is_spmd): each actor takes one GPU, not `gpus`; see the header comment.
+    bool is_spmd = false;
     bool has_runtime_env = false;
     ray::RuntimeEnv runtime_env;
     // Concurrent calls per actor (the pool's slots_per_actor).
@@ -131,6 +145,11 @@ public:
     cosmos_xenna::ray_utils::ActorHandle create_actor_with_env(
         const std::string& worker_id, const std::string& node,
         const std::map<std::string, std::string>& env_vars) override;
+    // _get_rendevous_params_for_node (actor_pool.py 368-391) on the node: see the header comment. Throws when the node is
+    // not a Ray node (or the cluster nodes are virtual), when the remote pick fails, or when the picked port is in
+    // used_ports. Nothing is picked locally: a port of another machine is never returned for the node.
+    cosmos_xenna::ray_utils::NcclRendevousParams pick_rendezvous(
+        const std::string& node_id, const std::set<long long>& used_ports) override;
     cosmos_xenna::ray_utils::ObjectHandle setup_on_node(cosmos_xenna::ray_utils::ActorHandle actor) override;
     cosmos_xenna::ray_utils::ObjectHandle setup(cosmos_xenna::ray_utils::ActorHandle actor) override;
     void get_setup(cosmos_xenna::ray_utils::ObjectHandle setup_ref) override;
