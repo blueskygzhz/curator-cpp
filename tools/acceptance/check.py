@@ -209,14 +209,22 @@ def actor_death_gate(policy):
         host = os.environ.get("CURATOR_CLUSTER")
         if not host:
             return "FAIL", "set --cluster HOST:PORT"
-        code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
-                         str(RAYAPI / "curator-ray-api"), host, "--actor-death", policy], timeout=1500)
-        summary = [l for l in out.splitlines() if l.startswith("policy=")]
-        # Keep the per-check lines: a bare "driver exit" is not enough to see which check failed.
-        failed = [l for l in out.splitlines() if l.startswith("FAIL ")]
-        if code == 0:
-            return "PASS", summary[-1] if summary else ""
-        return "FAIL", ("; ".join(failed) + " | " + (summary[-1] if summary else out[-200:]))
+        # A kill that lands after the driver already finished is not evidence (recovery_loop.py marks it invalid).
+        # Retry such runs; only a valid run decides the gate.
+        last = ("FAIL", "no valid run")
+        for attempt in range(1, 4):
+            code, out = run([PY, "tools/acceptance/recovery_loop.py", str(BUILD / "curator-cpp"),
+                             str(RAYAPI / "curator-ray-api"), host, "--actor-death", policy], timeout=1500)
+            summary = [l for l in out.splitlines() if l.startswith("policy=")]
+            failed = [l for l in out.splitlines() if l.startswith("FAIL ")]
+            invalid = "invalid_run=1" in out
+            if invalid:
+                last = ("FAIL", f"attempt {attempt}: kill after the driver finished (not evidence), retrying")
+                continue
+            if code == 0:
+                return "PASS", f"attempt {attempt}: " + (summary[-1] if summary else "")
+            return "FAIL", ("; ".join(failed) + " | " + (summary[-1] if summary else out[-200:]))
+        return last
     return check
 
 
@@ -236,10 +244,16 @@ def cluster_job():
     host = os.environ.get("CURATOR_CLUSTER")
     if not host:
         return "FAIL", "set --cluster HOST:PORT"
-    ref_dir = pathlib.Path("/tmp/job_base")
-    inp = ref_dir / "in"
-    if not inp.is_dir():
-        return "FAIL", "missing /tmp/job_base/in (build the job baseline first)"
+    # The input is generated here, not read from a scratch directory, so the gate is reproducible on any host.
+    # Each file has short rows (word-count 1 or 2) so the filter drops some records; the comparison then tests work.
+    inp = pathlib.Path(tempfile.mkdtemp()) / "in"
+    inp.mkdir()
+    for i in range(4):
+        rows = []
+        for r in range(3000):
+            text = "ab" if r % 3 == 0 else f"see https://example.com/f{i}r{r} for item {r}, it's fine\nnext {r}"
+            rows.append(json.dumps({"id": f"{i}-{r}", "text": text}))
+        (inp / f"part-0{i}.jsonl").write_text("\n".join(rows) + "\n")
     cmd_tail = ["--", "score-filter", "--filter", "word-count", "--min", "2", "--score-field", "wc",
                 "--output-field", "id", "--output-field", "text", "--output-field", "wc"]
     for mode in ("local", "upload"):

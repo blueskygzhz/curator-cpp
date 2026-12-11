@@ -114,6 +114,9 @@ def main():
         }
     for name, ok in checks.items():
         print(("PASS" if ok else "FAIL"), name)
+    # A run is only evidence when the kill landed while the driver was still working. Otherwise the kill proved
+    # nothing about the policy, and the gate must retry rather than count it as a pass or a fail.
+    print(f"invalid_run={0 if killed_while_running else 1}")
     print(f"policy={policy} killed={killed} pid={killed_pid} running_at_kill={killed_while_running} driver_exit={proc.returncode} hung={hung} "
           f"lost_events={lost} resubmitted={resubmitted} gave_up={gave_up}")
     for line in text.splitlines():
