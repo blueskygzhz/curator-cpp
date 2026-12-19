@@ -1005,6 +1005,15 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         const long long slots = plan.barrier ? 1 : stage_slots_per_actor(plan, pipeline_);
         const double cpus = (!plan.barrier && options_.worker_cpus > 0) ? options_.worker_cpus : plan.resources.cpus;
         const long long batch_size = plan.barrier ? kBarrierBatchSize : 1;
+        // A non-barrier stage call takes N upstream outputs, N = the stage's batch_size (upstream
+        // stage_batch_size: a task is that many refs). A serving input is one call per stage (one ref).
+        const long long stage_batch_size = plan.barrier ? batch_size : serving ? 1 : plan.batch_size;
+        if (!plan.barrier && !serving && plan.batch_size > StageActor::kMaxBatchArity) {
+            throw std::invalid_argument(
+                plan.name + ": batch_size " + std::to_string(plan.batch_size) + " exceeds the Ray C++ API limit of " +
+                std::to_string(StageActor::kMaxBatchArity) +
+                " ObjectRef arguments per call (a stage call takes its batch_size upstream outputs as refs)");
+        }
 
         streaming::PipelineStageSpec stage;
         stage.spec.stage_class_name = plan.class_name;
@@ -1026,7 +1035,7 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         stage.spec.worker_restart_interval_m = stage_worker_restart_interval_m(plan, pipeline_);
         stage.spec.has_max_setup_failure_percentage = plan.has_max_setup_failure_percentage;
         stage.spec.max_setup_failure_percentage = stage_max_setup_failure_percentage(plan, pipeline_);
-        stage.stage_batch_size = static_cast<std::size_t>(batch_size);
+        stage.stage_batch_size = static_cast<std::size_t>(stage_batch_size);
         stage.required_resources = scheduling::Resources(
             static_cast<float>(cpus), static_cast<float>(plan.resources.gpus), plan.resources.is_spmd);
         pipeline_spec.stages.push_back(stage);
@@ -1044,9 +1053,6 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         actor.is_spmd = plan.resources.is_spmd;
         actor.has_runtime_env = actor_runtime_env(env_, plan.runtime_env_json, &actor.runtime_env);
         actor.max_concurrency = slots;
-        // A serving input is one call per stage: the input is not cut into batch_size chunks, so its result is one
-        // sample (see ServingIoSink).
-        actor.batch_size = serving ? std::numeric_limits<long long>::max() : plan.batch_size;
         actor.barrier = plan.barrier;
         actor.ignore_failures = stage_ignore_failures(plan, pipeline_);
         actor_specs.push_back(actor);

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace curator {
 class ProcessingStage;
@@ -45,7 +46,32 @@ public:
     // than thrown so one bad batch cannot abort the worker process.
     std::string ProcessBatch(std::string batch_jsonl);
 
+    // Small status of one output produced by this actor: "OK\n<size>" (size of the payload), or the
+    // failure marker ("ERR\n<msg>" / "ERRRESTART\n<msg>"). Called on the producing actor, which holds the
+    // output in its local object store, so the driver never pulls the payload of an intermediate output.
+    std::string StatusOf(std::string output);
+
+    // Fixed-arity variants for upstream-aligned calls: N upstream outputs, each one "OK\n<jsonl>",
+    // "ERR\n<msg>" or "ERRRESTART\n<msg>", arrive as N top-level ObjectRef arguments. A failed upstream
+    // output is passed through unchanged (it is the result of this call); otherwise the payloads are
+    // concatenated and processed as one batch. N is capped at kMaxBatchArity (C++ cannot take a
+    // variable-length list of refs; see the near-alignment notes).
+    std::string ProcessBatch2(std::string a1, std::string a2);
+    std::string ProcessBatch3(std::string a1, std::string a2, std::string a3);
+    std::string ProcessBatch4(std::string a1, std::string a2, std::string a3, std::string a4);
+    std::string ProcessBatch5(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5);
+    std::string ProcessBatch6(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                              std::string a6);
+    std::string ProcessBatch7(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                              std::string a6, std::string a7);
+    std::string ProcessBatch8(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                              std::string a6, std::string a7, std::string a8);
+    static constexpr int kMaxBatchArity = 8;
+
 private:
+    // The shared body of the fixed-arity variants: pass-through of failures, otherwise one batch.
+    std::string ProcessUpstreamOutputs(const std::vector<std::string>& outputs);
+
     StageActor(std::string class_name, std::string config_json, std::string retry_config_json);
 
     // One-time hooks before this actor's first batch: setup_on_node then setup, in the upstream

@@ -96,8 +96,6 @@ struct RayStageActorSpec {
     ray::RuntimeEnv runtime_env;
     // Concurrent calls per actor (the pool's slots_per_actor).
     long long max_concurrency = 1;
-    // Records per call: a task's input is cut into chunks of this many records, one call each.
-    long long batch_size = 1;
     // A barrier stage receives all of its input in one call (ExactDuplicates).
     bool barrier = false;
     bool ignore_failures = false;
@@ -132,7 +130,9 @@ public:
     // ray.put of one sample (JSONL text) with its ordering key. The handle is what the loop is given as input.
     cosmos_xenna::ray_utils::ObjectHandle put_sample(std::vector<std::size_t> key, std::string text);
     // Text and key of a sample handle. Throws std::out_of_range for a handle that is not a live sample.
-    const std::string& sample_text(cosmos_xenna::ray_utils::ObjectHandle handle) const;
+    // sample_text Gets the sample's object: the driver reads a payload only at the sink (final output / serving
+    // result), never for an intermediate stage output.
+    std::string sample_text(cosmos_xenna::ray_utils::ObjectHandle handle) const;
     const std::vector<std::size_t>& sample_key(cosmos_xenna::ray_utils::ObjectHandle handle) const;
 
     // Counts per stage, in the order of the stage specs.
@@ -168,23 +168,28 @@ private:
 
     struct Sample {
         std::vector<std::size_t> key;
-        std::string text;
+        // The sample's JSONL text ("OK\n<jsonl>") lives in the Ray object store; the driver holds only the ref.
+        ray::ObjectRef<std::string> ref;
     };
 
-    // One StageActor call: a ProcessBatch of one chunk, or the Init of setup.
+    // One StageActor call: a ProcessBatchN of N upstream refs, or the Init of setup.
     struct Call {
         bool is_init = false;
         std::size_t stage = 0;
         std::string worker_id;
-        // The chunk, kept until the call finishes, so it can be resubmitted.
-        std::string input;
+        // The input refs, kept until the call finishes so the same refs can be resubmitted (upstream requeue).
+        std::vector<ray::ObjectRef<std::string>> input_refs;
         std::vector<std::size_t> key;
         ray::ObjectRef<std::string> ref;
+        // Small status of ref, read on the producer actor (StageActor::StatusOf): "OK\n" / "ERR\n..." /
+        // "ERRRESTART\n...". The driver never Gets the payload of an intermediate output.
+        ray::ObjectRef<std::string> status_ref;
+        bool status_issued = false;
         long long generation = 0;
         int attempts = 0;
         double submitted_s = 0.0;
         bool done = false;
-        // Init: "" on success, "ERR\n<message>" on failure. ProcessBatch: its return value.
+        // Init: "" on success, "ERR\n<message>" on failure. Else: the status returned by StatusOf.
         std::string result;
     };
 
@@ -219,8 +224,10 @@ private:
     ray::ActorHandle<StageActor> spawn(std::size_t stage, const std::string& worker_id, long long generation,
                                        const std::map<std::string, std::string>& env_vars, const std::string& node);
     void replace_actor(const std::string& worker_id);
-    ObjectHandle submit_chunk(Task* task, const std::string& worker_id, std::size_t stage, std::string input,
-                              std::vector<std::size_t> key);
+    ObjectHandle submit_chunk(Task* task, const std::string& worker_id, std::size_t stage,
+                              std::vector<ray::ObjectRef<std::string>> input_refs, std::vector<std::size_t> key);
+    // Issues the ProcessBatchN (or Init) call of a Call on the current generation of its worker.
+    void issue_call(Call& call);
     void refresh(const std::vector<ObjectHandle>& call_handles);
     void finish_call(ObjectHandle call_handle);
     // kFail: throws. kRetry: resubmits the call, or fails it after kMaxCallRetries.

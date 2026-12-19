@@ -141,7 +141,27 @@ void StageActor::Setup() {
     initialized_ = true;
 }
 
+namespace {
+
+bool has_failure_prefix(const std::string& output) {
+    return output.rfind("ERR\n", 0) == 0 || output.rfind("ERRRESTART\n", 0) == 0;
+}
+
+std::string strip_status_prefix(const std::string& output) {
+    return output.rfind("OK\n", 0) == 0 ? output.substr(3) : output;
+}
+
+}  // namespace
+
 std::string StageActor::ProcessBatch(std::string batch_jsonl) {
+    // A batch passed as an upstream output carries its status prefix ("OK\n<jsonl>"); a failure marker is
+    // passed through unchanged (this call's result). Raw JSONL (an initial input) has neither prefix.
+    if (has_failure_prefix(batch_jsonl)) {
+        return batch_jsonl;
+    }
+    if (batch_jsonl.rfind("OK\n", 0) == 0) {
+        batch_jsonl.erase(0, 3);
+    }
     // Build and set up once (Init takes init_mutex_). The batch itself runs without a lock, so
     // calls on this actor still overlap as max_concurrency allows.
     const std::string build_error = Init();
@@ -179,6 +199,76 @@ std::string StageActor::ProcessBatch(std::string batch_jsonl) {
         }
         return "ERR\n" + message;
     }
+}
+
+std::string StageActor::StatusOf(std::string output) {
+    if (has_failure_prefix(output)) {
+        return output;
+    }
+    const std::string payload = strip_status_prefix(output);
+    return "OK\n" + std::to_string(payload.size());
+}
+
+std::string StageActor::ProcessUpstreamOutputs(const std::vector<std::string>& outputs) {
+    // A failed upstream output is this call's result: it is not processed, so the driver sees the same
+    // failure marker the upstream stage produced, and its ignore_failures / restart policy applies once.
+    for (const std::string& output : outputs) {
+        if (has_failure_prefix(output)) {
+            return output;
+        }
+    }
+    // Concatenate the payloads ("OK\n" stripped), one JSONL record per line.
+    std::string joined;
+    for (const std::string& output : outputs) {
+        std::string payload = strip_status_prefix(output);
+        if (payload.empty()) {
+            continue;
+        }
+        joined += payload;
+        if (joined.back() != '\n') {
+            joined.push_back('\n');
+        }
+    }
+    if (joined.empty()) {
+        // An empty upstream output carries no records (as in the actor-pool path): nothing to process.
+        return "OK\n";
+    }
+    return ProcessBatch(std::move(joined));
+}
+
+std::string StageActor::ProcessBatch2(std::string a1, std::string a2) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2)});
+}
+
+std::string StageActor::ProcessBatch3(std::string a1, std::string a2, std::string a3) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3)});
+}
+
+std::string StageActor::ProcessBatch4(std::string a1, std::string a2, std::string a3, std::string a4) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4)});
+}
+
+std::string StageActor::ProcessBatch5(std::string a1, std::string a2, std::string a3, std::string a4,
+                                      std::string a5) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5)});
+}
+
+std::string StageActor::ProcessBatch6(std::string a1, std::string a2, std::string a3, std::string a4,
+                                      std::string a5, std::string a6) {
+    return ProcessUpstreamOutputs(
+        {std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5), std::move(a6)});
+}
+
+std::string StageActor::ProcessBatch7(std::string a1, std::string a2, std::string a3, std::string a4,
+                                      std::string a5, std::string a6, std::string a7) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7)});
+}
+
+std::string StageActor::ProcessBatch8(std::string a1, std::string a2, std::string a3, std::string a4,
+                                      std::string a5, std::string a6, std::string a7, std::string a8) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8)});
 }
 
 namespace {
@@ -222,4 +312,7 @@ long long PickRendezvousPort(std::vector<long long> used_ports) {
 }
 
 RAY_REMOTE(PickRendezvousPort);
-RAY_REMOTE(StageActor::FactoryCreate, &StageActor::Init, &StageActor::ProcessBatch);
+RAY_REMOTE(StageActor::FactoryCreate, &StageActor::Init, &StageActor::ProcessBatch,
+           &StageActor::StatusOf, &StageActor::ProcessBatch2, &StageActor::ProcessBatch3,
+           &StageActor::ProcessBatch4, &StageActor::ProcessBatch5, &StageActor::ProcessBatch6,
+           &StageActor::ProcessBatch7, &StageActor::ProcessBatch8);
