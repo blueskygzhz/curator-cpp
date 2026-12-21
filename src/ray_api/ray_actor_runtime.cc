@@ -96,8 +96,29 @@ ObjectHandle RayActorRuntime::put_sample(std::vector<std::size_t> key, std::stri
     if (!key.empty()) {
         pending_by_root_[key.front()] += 1;
     }
-    samples_[handle] = Sample{std::move(key), ray::Put(std::move(text))};
+    samples_[handle] = Sample{std::move(key), ray::Put(std::move(text)), nullptr};
     return handle;
+}
+
+ObjectHandle RayActorRuntime::register_input(std::vector<std::size_t> key, std::function<std::string()> load) {
+    const ObjectHandle handle = new_handle();
+    if (!key.empty()) {
+        pending_by_root_[key.front()] += 1;
+    }
+    samples_[handle] = Sample{std::move(key), ray::ObjectRef<std::string>(), std::move(load)};
+    return handle;
+}
+
+void RayActorRuntime::materialize_input(ObjectHandle handle) {
+    Sample& sample = samples_.at(handle);
+    if (!sample.load) {
+        return;
+    }
+    // Upstream: ray.put(x) when the first stage takes the task (streaming.py 782). If load throws, the sample stays
+    // registered and the exception leaves the run.
+    std::string text = sample.load();
+    sample.ref = ray::Put(std::move(text));
+    sample.load = nullptr;
 }
 
 bool RayActorRuntime::root_finished(std::size_t root) const {
@@ -122,7 +143,11 @@ std::vector<ObjectHandle> RayActorRuntime::root_outputs(std::size_t root) const 
 std::string RayActorRuntime::sample_text(ObjectHandle handle) const {
     // Reads the payload: only the sink (final output / serving result) calls this on stage outputs. The stored
     // text of a stage output carries its status prefix ("OK\n"), which is stripped here; initial inputs are raw.
-    const std::string value = *samples_.at(handle).ref.Get();
+    const Sample& sample = samples_.at(handle);
+    if (sample.load) {
+        throw std::logic_error("sample_text: the input has not been read into the object store yet");
+    }
+    const std::string value = *sample.ref.Get();
     return has_prefix(value, "OK\n") ? value.substr(3) : value;
 }
 

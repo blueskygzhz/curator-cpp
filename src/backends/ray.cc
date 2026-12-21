@@ -360,8 +360,28 @@ struct StageRun {
 
 }  // namespace
 
+namespace {
+
+// The text of one partition: its files, concatenated in path order (the batch of FilePartitioningStage /
+// JsonlReaderStage). Throws std::invalid_argument for a file that cannot be read, as the driver's reader did.
+std::string read_partition_text(const std::vector<std::string>& files) {
+    std::string text;
+    for (const std::string& path : files) {
+        std::ifstream in(path.c_str(), std::ios::binary);
+        if (!in) {
+            throw std::invalid_argument("cannot read input file: " + path);
+        }
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        text += buffer.str();
+    }
+    return text;
+}
+
+}  // namespace
+
 std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>& plans,
-                                                   const std::vector<std::string>& batches,
+                                                   const std::vector<std::vector<std::string>>& partitions,
                                                    std::vector<StageRunStats>* stats,
                                                    const BatchDoneCallback& on_batch_done) {
     if (plans.empty()) {
@@ -386,7 +406,13 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         }
     }
     if (options_.execution_path == RayExecutionPath::kStreamingLoop) {
-        return run_pipeline_loop(plans, batches, stats, nullptr, on_batch_done);
+        return run_pipeline_loop(plans, partitions, stats, nullptr, on_batch_done);
+    }
+    // The actor-pool path takes its batches up front (it has no lazy input).
+    std::vector<std::string> batches;
+    batches.reserve(partitions.size());
+    for (const auto& partition : partitions) {
+        batches.push_back(read_partition_text(partition));
     }
     // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
@@ -939,7 +965,7 @@ void RayExecutor::run_serving(const std::vector<StagePlan>& plans, ServingIo& io
     if (options_.execution_path != RayExecutionPath::kStreamingLoop) {
         throw std::invalid_argument("execution_mode serving runs on the loop executor; --executor pools cannot serve");
     }
-    run_pipeline_loop(plans, std::vector<std::string>(), stats, &io, BatchDoneCallback());
+    run_pipeline_loop(plans, std::vector<std::vector<std::string>>(), stats, &io, BatchDoneCallback());
 }
 
 // The kStreamingLoop path. The ported cosmos-xenna run_pipeline schedules one pool per stage: the STREAMING loop
@@ -950,7 +976,7 @@ void RayExecutor::run_serving(const std::vector<StagePlan>& plans, ServingIo& io
 // inside process_data, the same cut the actor-pool path makes; a SERVING input is not cut (one call per stage). Outputs
 // are ordered by their input key, so the result is in input order whatever order the loop finishes them in.
 std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StagePlan>& plans,
-                                                        const std::vector<std::string>& batches,
+                                                        const std::vector<std::vector<std::string>>& partitions,
                                                         std::vector<StageRunStats>* stats, ServingIo* serving_io,
                                                         const BatchDoneCallback& on_batch_done) {
     namespace streaming = cosmos_xenna::pipelines::streaming;
@@ -1140,18 +1166,29 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
                             real_nodes ? options_.cluster_nodes : std::vector<ClusterNode>());
     streaming::LoopPipelineSpec loop;
     loop.pipeline = pipeline_spec;
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        loop.input_data.push_back(runtime.put_sample(std::vector<std::size_t>(1, i), batches[i]));
+    // Upstream's input is one small task per partition (the file group), not its data: the text is read and put when
+    // the first stage takes the partition (hooks.put / BatchHooks::put below, streaming.py 782). A serving run has no
+    // partitions; its inputs come from io.
+    if (serving_io == nullptr) {
+        for (std::size_t i = 0; i < partitions.size(); ++i) {
+            const std::vector<std::string> files = partitions[i];
+            loop.input_data.push_back(runtime.register_input(std::vector<std::size_t>(1, i),
+                                                             [files]() { return read_partition_text(files); }));
+        }
     }
+    const auto materialize = [&runtime](cosmos_xenna::ray_utils::ObjectHandle handle) {
+        runtime.materialize_input(handle);
+        return handle;
+    };
     // A batch is reported once none of its samples is left in a stage that will consume it (RayActorRuntime::
     // root_finished). Each batch is reported once; the final pass after the loop catches batches that finished in the
     // last round, which the loop does not run its round hook for.
-    std::vector<bool> reported(batches.size(), false);
+    std::vector<bool> reported(partitions.size(), false);
     const auto report_finished_batches = [&]() {
         if (!on_batch_done) {
             return;
         }
-        for (std::size_t root = 0; root < batches.size(); ++root) {
+        for (std::size_t root = 0; root < partitions.size(); ++root) {
             if (reported[root] || !runtime.root_finished(root)) {
                 continue;
             }
@@ -1175,6 +1212,7 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         queues.sink = &sink;
         loop.serving_queues = &queues;
         streaming::LoopHooks hooks;
+        hooks.put = materialize;
         hooks.on_round_end = [&quiescent](const streaming::RoundView& view) {
             bool idle = view.input_queue.size() == 0;
             for (const streaming::Queue& queue : view.queues) {
@@ -1193,10 +1231,13 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         batch::BatchPipelineSpec batch_spec;
         batch_spec.pipeline = loop.pipeline;
         batch_spec.input_data = loop.input_data;
-        result = batch::run_pipeline(batch_spec, cluster, allocator, runtime);
+        batch::BatchHooks batch_hooks;
+        batch_hooks.put = materialize;
+        result = batch::run_pipeline(batch_spec, cluster, allocator, runtime, batch_hooks);
     } else {
         streaming::PyRandom rng;
         streaming::LoopHooks hooks;
+        hooks.put = materialize;
         hooks.on_round_end = [&report_finished_batches](const streaming::RoundView&) { report_finished_batches(); };
         result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng, hooks);
     }

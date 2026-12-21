@@ -69,6 +69,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -129,6 +130,14 @@ public:
 
     // ray.put of one sample (JSONL text) with its ordering key. The handle is what the loop is given as input.
     cosmos_xenna::ray_utils::ObjectHandle put_sample(std::vector<std::size_t> key, std::string text);
+    // A loop input whose text is not read yet (upstream: the input is a file group task, and the reader stage reads
+    // it). load produces the text; it runs when the first stage takes the input (materialize_input), so a partition
+    // that is never taken (a completed one on resume) is never read. Counted in root_finished like put_sample.
+    cosmos_xenna::ray_utils::ObjectHandle register_input(std::vector<std::size_t> key,
+                                                         std::function<std::string()> load);
+    // ray.put of a registered input's text (load() runs here). A no-op for a sample that is already in the object store.
+    // Throws whatever load throws (the run fails, as for any stage input that cannot be read).
+    void materialize_input(cosmos_xenna::ray_utils::ObjectHandle handle);
     // Text and key of a sample handle. Throws std::out_of_range for a handle that is not a live sample.
     // sample_text Gets the sample's object: the driver reads a payload only at the sink (final output / serving
     // result), never for an intermediate stage output.
@@ -179,6 +188,9 @@ private:
         std::vector<std::size_t> key;
         // The sample's JSONL text ("OK\n<jsonl>") lives in the Ray object store; the driver holds only the ref.
         ray::ObjectRef<std::string> ref;
+        // Set while the input is registered but not yet in the object store (register_input); cleared by
+        // materialize_input.
+        std::function<std::string()> load;
     };
 
     // One StageActor call: a ProcessBatchN of N upstream refs, or the Init of setup.

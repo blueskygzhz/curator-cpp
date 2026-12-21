@@ -386,18 +386,8 @@ int main(int argc, char** argv) {
             partitions = curator::partition_files_by_count(files, 1);
         }
 
-        // One batch per partition, matching FilePartitioningStage / JsonlReaderStage batching: a
-        // batch is the concatenation of its partition's files, in path order.
-        std::vector<std::string> batches;
-        batches.reserve(partitions.size());
-        for (const auto& partition : partitions) {
-            std::string batch;
-            for (const auto& file : partition) {
-                batch += read_text_file(file);
-            }
-            batches.push_back(std::move(batch));
-        }
-
+        // The partitions are read by the executor when the first stage takes them (as upstream's reader stage does), so
+        // the driver holds only the file lists here.
         std::cerr << "curator-ray-api: " << files.size() << " files in " << partitions.size()
                   << " batches, " << plans.size() << " stages\n";
         if (options.verbose) {
@@ -422,8 +412,7 @@ int main(int argc, char** argv) {
         std::vector<curator::StageRunStats> stats;
         std::vector<std::string> outputs;
         if (checkpoint_path.empty()) {
-            outputs = ray_executor.run_pipeline(plans, batches, &stats);
-            batches.clear();
+            outputs = ray_executor.run_pipeline(plans, partitions, &stats);
         } else {
             // Pipeline.run(checkpoint_path=...): every partition is a source. Its id is the deterministic hash of its
             // paths; it completes when its output is written, so a failed run keeps the sources it finished.
@@ -449,16 +438,15 @@ int main(int argc, char** argv) {
 
             // Slurm array: this shard runs only the sources assigned to it (filter_slurm_array_source_tasks).
             std::vector<std::string> active_ids;
-            std::vector<std::string> active_batches;
+            std::vector<std::vector<std::string>> active_partitions;
             for (std::size_t i = 0; i < source_ids.size(); ++i) {
                 if (!slurm_array ||
                     curator::slurm_array_shard_for_task("0_" + source_ids[i], slurm_config) ==
                         slurm_config.shard_index) {
                     active_ids.push_back(source_ids[i]);
-                    active_batches.push_back(batches[i]);
+                    active_partitions.push_back(partitions[i]);
                 }
             }
-            batches.clear();
 
             // <output>/.parts/<source_id>.jsonl holds each completed source's outputs; the run's output is their
             // concatenation in input order, so earlier runs' results are kept.
@@ -470,11 +458,12 @@ int main(int argc, char** argv) {
             const curator::ResumableRunResult run = curator::run_resumable_pipeline(
                 plans, checkpoint_path, "", active_ids,
                 [&](const std::vector<std::size_t>& kept, const curator::SourceDone& done) {
-                    std::vector<std::string> run_batches;
+                    // Only the kept partitions are given to the executor: a completed one is never read.
+                    std::vector<std::vector<std::string>> run_partitions;
                     for (const std::size_t index : kept) {
-                        run_batches.push_back(active_batches[index]);
+                        run_partitions.push_back(active_partitions[index]);
                     }
-                    ray_executor.run_pipeline(plans, run_batches, &stats,
+                    ray_executor.run_pipeline(plans, run_partitions, &stats,
                                               [&](std::size_t position, const std::vector<std::string>& texts, bool ok) {
                                                   done(kept[position], texts, ok);
                                               });

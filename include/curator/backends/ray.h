@@ -171,15 +171,17 @@ public:
     // code_search_path is where Ray workers find libcurator-ray-worker.so.
     void init(const std::string& code_search_path);
 
-    // Runs the pipeline over `batches` (each one JSONL text; the driver makes one batch per file
-    // partition, matching FilePartitioningStage / JsonlReaderStage batching). Every stage has its own
-    // actor pool; outputs flow to the next stage as they finish (STREAMING) or after the previous
-    // stage completes (BATCH). Returns the final stage's batches as JSONL strings, in input order.
-    // Throws std::runtime_error if a stage failed a batch without ignore_failures, after the run.
+    // Runs the pipeline over `partitions`: each partition is a list of JSONL files, and it is one batch (the files'
+    // texts concatenated in path order, matching FilePartitioningStage / JsonlReaderStage batching). A partition's files
+    // are read when the first stage takes it (loop executor, as upstream's reader stage), so a partition the run never
+    // takes is never read. Every stage has its own actor pool; outputs flow to the next stage as they finish (STREAMING)
+    // or after the previous stage completes (BATCH). Returns the final stage's batches as JSONL strings, in input order.
+    // Throws std::runtime_error if a stage failed a batch without ignore_failures, after the run; throws
+    // std::invalid_argument when a file cannot be read.
     // With on_batch_done (loop executor only), every batch is also reported through the callback as it completes; see
     // BatchDoneCallback. A barrier stage cannot be combined with it: its output is not attributable to one batch.
     std::vector<std::string> run_pipeline(const std::vector<StagePlan>& plans,
-                                          const std::vector<std::string>& batches,
+                                          const std::vector<std::vector<std::string>>& partitions,
                                           std::vector<StageRunStats>* stats = nullptr,
                                           const BatchDoneCallback& on_batch_done = BatchDoneCallback());
 
@@ -203,9 +205,9 @@ private:
     const PipelineOptions& pipeline_options() const { return pipeline_; }
 
     // The kStreamingLoop path of run_pipeline (see RayExecutionPath). Same inputs and outputs. With a serving io, the
-    // batches are ignored and the inputs come from io (run_serving).
+    // partitions are ignored and the inputs come from io (run_serving).
     std::vector<std::string> run_pipeline_loop(const std::vector<StagePlan>& plans,
-                                               const std::vector<std::string>& batches,
+                                               const std::vector<std::vector<std::string>>& partitions,
                                                std::vector<StageRunStats>* stats, ServingIo* serving,
                                                const BatchDoneCallback& on_batch_done = BatchDoneCallback());
 
