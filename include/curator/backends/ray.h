@@ -18,6 +18,7 @@
 //     the upstream Xenna stage specs
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -131,11 +132,22 @@ struct RayExecutorOptions {
     // --execution-mode: "streaming", "batch" or "serving", applied over the executor config's execution_mode when not
     // empty. Empty keeps the config's value.
     std::string execution_mode;
+    // Pipeline.run(checkpoint_path=...) resumability directory (local filesystem path). When set,
+    // every stage must be is_resumable and source partitions whose deterministic id is already
+    // completed are skipped on rerun.
+    std::string checkpoint_path;
     // True when the merged executor config carried at least one pipeline key, so `pipeline` holds
     // config values rather than the defaults.
     bool has_pipeline_config = false;
     bool verbose = false;
 };
+
+// Called once for every input batch as soon as all of its outputs are final (the batch's samples have left every
+// stage but the last). `outputs` are the last stage's JSONL outputs of that batch, in order (empty when every record
+// was filtered out); `ok` is false when a stage failed one of the batch's calls (ignore_failures). Batches are
+// reported in whatever order they finish; batch_index is the index into the `batches` argument. Loop executor only.
+using BatchDoneCallback =
+    std::function<void(std::size_t batch_index, const std::vector<std::string>& outputs, bool ok)>;
 
 // One stage's result after a pipeline run.
 struct StageRunStats {
@@ -164,9 +176,12 @@ public:
     // actor pool; outputs flow to the next stage as they finish (STREAMING) or after the previous
     // stage completes (BATCH). Returns the final stage's batches as JSONL strings, in input order.
     // Throws std::runtime_error if a stage failed a batch without ignore_failures, after the run.
+    // With on_batch_done (loop executor only), every batch is also reported through the callback as it completes; see
+    // BatchDoneCallback. A barrier stage cannot be combined with it: its output is not attributable to one batch.
     std::vector<std::string> run_pipeline(const std::vector<StagePlan>& plans,
                                           const std::vector<std::string>& batches,
-                                          std::vector<StageRunStats>* stats = nullptr);
+                                          std::vector<StageRunStats>* stats = nullptr,
+                                          const BatchDoneCallback& on_batch_done = BatchDoneCallback());
 
     // Runs the pipeline in SERVING mode (execution_mode "serving", loop executor only). The loop polls io for inputs
     // as they arrive (upstream streaming.py lines 697-709), hands each finished input's result back to io (lines
@@ -191,7 +206,8 @@ private:
     // batches are ignored and the inputs come from io (run_serving).
     std::vector<std::string> run_pipeline_loop(const std::vector<StagePlan>& plans,
                                                const std::vector<std::string>& batches,
-                                               std::vector<StageRunStats>* stats, ServingIo* serving);
+                                               std::vector<StageRunStats>* stats, ServingIo* serving,
+                                               const BatchDoneCallback& on_batch_done = BatchDoneCallback());
 
     RayExecutorOptions options_;
     PipelineOptions pipeline_;

@@ -392,6 +392,10 @@ DocumentBatch TextLengthFilterStage::process_data(DocumentBatch batch) {
 
 ExactDedupStage::ExactDedupStage(const std::string& config_json)
     : ProcessingStage("ExactDuplicates") {
+    // Deduplication fans in across every input partition, so its output for one partition depends on
+    // the others: it is not source-attributable and cannot run under checkpoint_path (upstream
+    // ExactDuplicates / shuffle stages set is_resumable = False).
+    is_resumable = false;
     const stage_detail::StageConfig config("ExactDuplicates", config_json);
     config.reject_unknown({"text_field", "normalize_text", "batch_size", "name", "cpus", "gpus",
                            "gpu_memory_gb", "is_spmd", "num_workers", "num_workers_per_node", "runtime_env"});

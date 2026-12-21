@@ -93,8 +93,30 @@ ObjectHandle RayActorRuntime::put_sample(std::vector<std::size_t> key, std::stri
     const ObjectHandle handle = new_handle();
     // Inputs go into the object store once (upstream: the driver's ray.put of the input); the driver keeps
     // only the ref, as it does for stage outputs.
+    if (!key.empty()) {
+        pending_by_root_[key.front()] += 1;
+    }
     samples_[handle] = Sample{std::move(key), ray::Put(std::move(text))};
     return handle;
+}
+
+bool RayActorRuntime::root_finished(std::size_t root) const {
+    const auto it = pending_by_root_.find(root);
+    return it == pending_by_root_.end() || it->second == 0;
+}
+
+bool RayActorRuntime::root_failed(std::size_t root) const { return failed_roots_.count(root) != 0; }
+
+std::vector<ObjectHandle> RayActorRuntime::root_outputs(std::size_t root) const {
+    const auto it = outputs_by_root_.find(root);
+    if (it == outputs_by_root_.end()) {
+        return std::vector<ObjectHandle>();
+    }
+    std::vector<ObjectHandle> handles = it->second;
+    std::stable_sort(handles.begin(), handles.end(), [this](ObjectHandle a, ObjectHandle b) {
+        return key_less(samples_.at(a).key, samples_.at(b).key);
+    });
+    return handles;
 }
 
 std::string RayActorRuntime::sample_text(ObjectHandle handle) const {
@@ -653,6 +675,11 @@ TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
             if (!size_text.empty() && size_text != "0") {
                 const ObjectHandle handle = new_handle();
                 samples_[handle] = Sample{call.key, call.ref};
+                if (stage + 1 < stages_.size()) {
+                    pending_by_root_[call.key.front()] += 1;
+                } else {
+                    outputs_by_root_[call.key.front()].push_back(handle);
+                }
                 result.out_data.push_back(handle);
             }
             counters_[stage].outputs += 1;
@@ -662,6 +689,7 @@ TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
             if (!spec.ignore_failures) {
                 throw std::runtime_error(spec.pool_name + ": batch failed: " + message);
             }
+            failed_roots_.insert(call.key.front());
             counters_[stage].failures += 1;
             std::cerr << "curator-ray-api: " << spec.pool_name << " batch failed"
                       << (is_restart ? ", restarting worker" : "") << ": " << message << "\n";
@@ -677,7 +705,15 @@ TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
         calls_.erase(call_handle);
     }
     for (ObjectHandle input : task.inputs) {
-        samples_.erase(input);
+        const auto sample = samples_.find(input);
+        if (sample != samples_.end()) {
+            const std::size_t root = sample->second.key.front();
+            auto pending = pending_by_root_.find(root);
+            if (pending != pending_by_root_.end() && pending->second > 0) {
+                pending->second -= 1;
+            }
+            samples_.erase(sample);
+        }
     }
     tasks_.erase(dynamic_ref);
 

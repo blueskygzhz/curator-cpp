@@ -89,6 +89,9 @@ public:
     // Plain upstream class attributes, instance-overridable (build() assigns them).
     bool is_source_stage = false;
     bool is_sink_stage = false;
+    // stages/base.py is_resumable: whether the stage may run with Pipeline.run(checkpoint_path).
+    // Stages whose input->output mapping is not source-attributable override it to false.
+    bool is_resumable = true;
 
     virtual Resources resources() const { return Resources(); }
     virtual bool has_batch_size() const { return false; }

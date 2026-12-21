@@ -362,7 +362,8 @@ struct StageRun {
 
 std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>& plans,
                                                    const std::vector<std::string>& batches,
-                                                   std::vector<StageRunStats>* stats) {
+                                                   std::vector<StageRunStats>* stats,
+                                                   const BatchDoneCallback& on_batch_done) {
     if (plans.empty()) {
         throw std::invalid_argument("pipeline has no stages");
     }
@@ -373,8 +374,19 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         // Upstream's SERVING run takes its inputs from the serving queues, which a batch list does not provide.
         throw std::invalid_argument("execution_mode serving takes its inputs from a serving queue: use run_serving");
     }
+    if (on_batch_done) {
+        if (options_.execution_path != RayExecutionPath::kStreamingLoop) {
+            throw std::invalid_argument("per-batch completion needs the loop executor (--executor loop)");
+        }
+        for (const StagePlan& plan : plans) {
+            if (plan.barrier) {
+                throw std::invalid_argument(plan.name + " is a barrier stage: its output is not attributable to one "
+                                            "batch, so batches cannot be reported as they complete");
+            }
+        }
+    }
     if (options_.execution_path == RayExecutionPath::kStreamingLoop) {
-        return run_pipeline_loop(plans, batches, stats, nullptr);
+        return run_pipeline_loop(plans, batches, stats, nullptr, on_batch_done);
     }
     // STREAMING: a stage runs as soon as it has input, so stage s+1 works on finished batches while
     // stage s is still producing later ones. BATCH (Xenna's batch mode): a stage starts only after
@@ -927,7 +939,7 @@ void RayExecutor::run_serving(const std::vector<StagePlan>& plans, ServingIo& io
     if (options_.execution_path != RayExecutionPath::kStreamingLoop) {
         throw std::invalid_argument("execution_mode serving runs on the loop executor; --executor pools cannot serve");
     }
-    run_pipeline_loop(plans, std::vector<std::string>(), stats, &io);
+    run_pipeline_loop(plans, std::vector<std::string>(), stats, &io, BatchDoneCallback());
 }
 
 // The kStreamingLoop path. The ported cosmos-xenna run_pipeline schedules one pool per stage: the STREAMING loop
@@ -939,7 +951,8 @@ void RayExecutor::run_serving(const std::vector<StagePlan>& plans, ServingIo& io
 // are ordered by their input key, so the result is in input order whatever order the loop finishes them in.
 std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StagePlan>& plans,
                                                         const std::vector<std::string>& batches,
-                                                        std::vector<StageRunStats>* stats, ServingIo* serving_io) {
+                                                        std::vector<StageRunStats>* stats, ServingIo* serving_io,
+                                                        const BatchDoneCallback& on_batch_done) {
     namespace streaming = cosmos_xenna::pipelines::streaming;
     namespace batch = cosmos_xenna::pipelines::batch;
     namespace private_ = cosmos_xenna::pipelines::private_;
@@ -1130,6 +1143,26 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
     for (std::size_t i = 0; i < batches.size(); ++i) {
         loop.input_data.push_back(runtime.put_sample(std::vector<std::size_t>(1, i), batches[i]));
     }
+    // A batch is reported once none of its samples is left in a stage that will consume it (RayActorRuntime::
+    // root_finished). Each batch is reported once; the final pass after the loop catches batches that finished in the
+    // last round, which the loop does not run its round hook for.
+    std::vector<bool> reported(batches.size(), false);
+    const auto report_finished_batches = [&]() {
+        if (!on_batch_done) {
+            return;
+        }
+        for (std::size_t root = 0; root < batches.size(); ++root) {
+            if (reported[root] || !runtime.root_finished(root)) {
+                continue;
+            }
+            reported[root] = true;
+            std::vector<std::string> texts;
+            for (cosmos_xenna::ray_utils::ObjectHandle handle : runtime.root_outputs(root)) {
+                texts.push_back(runtime.sample_text(handle));
+            }
+            on_batch_done(root, texts, !runtime.root_failed(root));
+        }
+    };
     streaming::PipelineResult result;
     if (serving) {
         // The serving queues (upstream PipelineSpec.serving_queues, specs.py 463-469): the driver's inputs and results.
@@ -1155,14 +1188,19 @@ std::vector<std::string> RayExecutor::run_pipeline_loop(const std::vector<StageP
         streaming::PyRandom rng;
         result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng, hooks);
     } else if (batch_mode) {
+        // BATCH runs the stages one after another, so no batch finishes before the last stage starts: batches are
+        // reported by the final pass below.
         batch::BatchPipelineSpec batch_spec;
         batch_spec.pipeline = loop.pipeline;
         batch_spec.input_data = loop.input_data;
         result = batch::run_pipeline(batch_spec, cluster, allocator, runtime);
     } else {
         streaming::PyRandom rng;
-        result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng);
+        streaming::LoopHooks hooks;
+        hooks.on_round_end = [&report_finished_batches](const streaming::RoundView&) { report_finished_batches(); };
+        result = streaming::run_pipeline(loop, cluster, allocator, runtime, rng, hooks);
     }
+    report_finished_batches();
 
     // The loop hands back the last stage's samples in whatever order they finished. Put them in input order.
     std::vector<cosmos_xenna::ray_utils::ObjectHandle> ordered = result.outputs;

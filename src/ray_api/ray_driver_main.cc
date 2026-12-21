@@ -51,7 +51,12 @@
 #include "curator/backends/partition.h"
 #include "curator/backends/pipeline_spec.h"
 #include "curator/backends/ray.h"
+#include "curator/backends/resumable_run.h"
+#include "curator/backends/slurm_array.h"
 #include "curator/stages/text/io/jsonl.h"
+#include "curator/utils/atomic_io.h"
+#include "curator/utils/checkpoint.h"
+#include "curator/utils/hash_utils.h"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -61,6 +66,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -145,6 +151,23 @@ std::string code_search_path() {
     return ".";
 }
 
+bool is_regular_file(const std::string& path) {
+    struct stat info;
+    return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+// The JSONL texts of one source's outputs, joined so every record ends with a newline.
+std::string join_jsonl(const std::vector<std::string>& texts) {
+    std::string joined;
+    for (const std::string& text : texts) {
+        joined += text;
+        if (!text.empty() && text.back() != '\n') {
+            joined.push_back('\n');
+        }
+    }
+    return joined;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -152,7 +175,7 @@ int main(int argc, char** argv) {
     std::string input_dir, output_dir, pipeline_path, files_per_partition, blocksize, node_count, cluster_cpus, stall_timeout, cluster_gpus;
     bool allow_gpu = false;   // --allow-gpu: GPU stages may run (off by default; see check_accelerator_gate)
     bool allow_spmd = false;  // --allow-spmd: SPMD stages may run (off by default)
-    std::string executor, worker_cpus, dashboard, actor_death;
+    std::string executor, worker_cpus, dashboard, actor_death, checkpoint_path;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -182,6 +205,7 @@ int main(int argc, char** argv) {
             else if (arg == "--executor-config") options.executor_config = value("--executor-config");
             else if (arg == "--existing-executor-config")
                 options.existing_executor_config = value("--existing-executor-config");
+            else if (arg == "--checkpoint-path") checkpoint_path = value("--checkpoint-path");
             else if (arg == "--env-vars") options.env_vars = value("--env-vars");
             else if (arg == "--verbose") options.verbose = true;
             else {
@@ -194,7 +218,7 @@ int main(int argc, char** argv) {
                 "[--files-per-partition N | --blocksize S] [--num-nodes N] [--cluster-cpus N] [--stall-timeout-s S] [--cluster-gpus N] "
                 "[--executor loop|pools] [--actor-death fail|retry] [--allow-gpu] [--allow-spmd] [--execution-mode streaming|batch|serving] [--worker-cpus N] "
                 "[--ray-address HOST:PORT] [--dashboard URL] [--executor-config JSON_FILE] "
-                "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--verbose]");
+                "[--existing-executor-config JSON_FILE] [--env-vars JSON] [--checkpoint-path DIR] [--verbose]");
         }
         if (!files_per_partition.empty() && !blocksize.empty()) {
             throw std::invalid_argument("Both 'files_per_partition' and 'blocksize' were "
@@ -253,6 +277,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("--worker-cpus must be positive");
             }
         }
+        options.checkpoint_path = checkpoint_path;
         const curator::PipelineDescription description =
             curator::read_pipeline_description(pipeline_path);
         std::vector<curator::StagePlan> plans = curator::plan_stages(description.stages, options.node_count);
@@ -324,6 +349,10 @@ int main(int argc, char** argv) {
         // read: a whole input directory (batch, streaming) or the directory queue (serving).
         curator::RayExecutor ray_executor(options);
         if (ray_executor.serving_mode()) {
+            if (!checkpoint_path.empty()) {
+                throw std::invalid_argument("--checkpoint-path does not apply to serving: a serving run has no fixed "
+                                            "set of sources to complete");
+            }
             // Serving: the inputs arrive while the run is going, so the input directory is not read up front, and an
             // input is a file, not a partition (the partition flags do not apply).
             if (!files_per_partition.empty() || !blocksize.empty()) {
@@ -391,9 +420,98 @@ int main(int argc, char** argv) {
         ray_executor.init(code_search_path());
 
         std::vector<curator::StageRunStats> stats;
-        const std::vector<std::string> outputs =
-            ray_executor.run_pipeline(plans, batches, &stats);
-        batches.clear();
+        std::vector<std::string> outputs;
+        if (checkpoint_path.empty()) {
+            outputs = ray_executor.run_pipeline(plans, batches, &stats);
+            batches.clear();
+        } else {
+            // Pipeline.run(checkpoint_path=...): every partition is a source. Its id is the deterministic hash of its
+            // paths; it completes when its output is written, so a failed run keeps the sources it finished.
+            std::vector<std::string> source_ids;
+            source_ids.reserve(partitions.size());
+            for (const auto& partition : partitions) {
+                source_ids.push_back(curator::get_deterministic_hash(partition));
+            }
+            curator::validate_resumable(plans);
+            curator::SlurmArrayConfig slurm_config;
+            const bool slurm_array = curator::SlurmArrayConfig::from_env(slurm_config);
+            std::unique_ptr<curator::CompletionManifest> completion_manifest;
+            if (slurm_array) {
+                if (curator::is_slurm_array_driver_process()) {
+                    curator::configure_slurm_array_failed_task_manifest_dir(checkpoint_path, slurm_config.shard_index);
+                    completion_manifest.reset(curator::build_slurm_array_completion_manifest(
+                        checkpoint_path, slurm_config.shard_index, slurm_config.total_shards,
+                        slurm_config.minimum_shard_index));
+                }
+            } else {
+                curator::configure_failed_task_manifest_dir(checkpoint_path);
+            }
+
+            // Slurm array: this shard runs only the sources assigned to it (filter_slurm_array_source_tasks).
+            std::vector<std::string> active_ids;
+            std::vector<std::string> active_batches;
+            for (std::size_t i = 0; i < source_ids.size(); ++i) {
+                if (!slurm_array ||
+                    curator::slurm_array_shard_for_task("0_" + source_ids[i], slurm_config) ==
+                        slurm_config.shard_index) {
+                    active_ids.push_back(source_ids[i]);
+                    active_batches.push_back(batches[i]);
+                }
+            }
+            batches.clear();
+
+            // <output>/.parts/<source_id>.jsonl holds each completed source's outputs; the run's output is their
+            // concatenation in input order, so earlier runs' results are kept.
+            const std::string parts_dir = output_dir + "/.parts";
+            ensure_directory(parts_dir);
+            const auto part_path = [&](std::size_t active_index) {
+                return parts_dir + "/" + active_ids[active_index] + ".jsonl";
+            };
+            const curator::ResumableRunResult run = curator::run_resumable_pipeline(
+                plans, checkpoint_path, "", active_ids,
+                [&](const std::vector<std::size_t>& kept, const curator::SourceDone& done) {
+                    std::vector<std::string> run_batches;
+                    for (const std::size_t index : kept) {
+                        run_batches.push_back(active_batches[index]);
+                    }
+                    ray_executor.run_pipeline(plans, run_batches, &stats,
+                                              [&](std::size_t position, const std::vector<std::string>& texts, bool ok) {
+                                                  done(kept[position], texts, ok);
+                                              });
+                },
+                [&](std::size_t active_index, const std::vector<std::string>& texts) {
+                    curator::write_text_atomically(part_path(active_index), join_jsonl(texts));
+                });
+
+            for (const std::size_t index : run.failed_indices) {
+                std::cerr << "curator-ray-api: source " << active_ids[index]
+                          << " did not complete (a stage failed one of its batches); it stays pending for the next run\n";
+            }
+            std::vector<bool> was_complete(active_ids.size(), false);
+            for (const std::size_t index : run.skipped_indices) {
+                was_complete[index] = true;
+            }
+            for (std::size_t index = 0; index < active_ids.size(); ++index) {
+                const std::string path = part_path(index);
+                if (is_regular_file(path)) {
+                    outputs.push_back(read_text_file(path));
+                } else if (was_complete[index]) {
+                    throw std::runtime_error("source " + active_ids[index] + " is complete in the checkpoint but its "
+                                             "output " + path + " is missing; restore that file or remove the "
+                                             "source from the checkpoint");
+                }
+            }
+
+            if (completion_manifest != nullptr) {
+                if (run.failed_indices.empty() && !curator::failed_task_manifest_exists()) {
+                    const std::string manifest_file = completion_manifest->mark_completed();
+                    std::cerr << "curator-ray-api: wrote Slurm array completion manifest to " << manifest_file << "\n";
+                } else {
+                    std::cerr << "curator-ray-api: the shard is incomplete (failed sources or a FailedTask manifest) "
+                                 "and will be selected for retry\n";
+                }
+            }
+        }
 
         // The final stage's batches, concatenated in order. The output column list is the union of
         // the batches' columns in first-seen order, which is what the CLI's whole-input read sees;

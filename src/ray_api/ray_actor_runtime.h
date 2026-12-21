@@ -138,6 +138,15 @@ public:
     // Counts per stage, in the order of the stage specs.
     const std::vector<RayStageCounters>& counters() const { return counters_; }
 
+    // Per-batch progress. The root of a sample is the first component of its key: the index of the input batch it
+    // descends from (every stage output extends the key of its input, see process_data). A root is finished when no
+    // sample of it is still waiting for a later stage, so its final outputs cannot change any more. A root is failed
+    // when a stage failed one of its calls (only possible with ignore_failures, otherwise the run throws).
+    bool root_finished(std::size_t root) const;
+    bool root_failed(std::size_t root) const;
+    // The final-stage samples of a root, in key order (empty when every record of the root was filtered out).
+    std::vector<cosmos_xenna::ray_utils::ObjectHandle> root_outputs(std::size_t root) const;
+
     // cosmos_xenna::ray_utils::ActorRuntime.
     cosmos_xenna::ray_utils::ActorHandle create_actor(const std::string& worker_id, const std::string& node) override;
     // Pins the actor to `node` when the runtime has cluster nodes, and throws when `node` is not one of them (see the
@@ -243,6 +252,11 @@ private:
     std::vector<ClusterNode> cluster_nodes_;
     ObjectHandle next_handle_ = 1;
     std::map<ObjectHandle, Sample> samples_;
+    // Samples that a later stage will still consume, counted per root (see root_finished). Final-stage outputs are
+    // not counted: nothing consumes them, they are the run's result.
+    std::map<std::size_t, std::size_t> pending_by_root_;
+    std::set<std::size_t> failed_roots_;
+    std::map<std::size_t, std::vector<ObjectHandle>> outputs_by_root_;
     std::map<ObjectHandle, Call> calls_;
     std::map<ObjectHandle, Task> tasks_;
     std::map<std::string, Actor> actors_;

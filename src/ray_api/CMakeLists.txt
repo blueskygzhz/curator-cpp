@@ -123,6 +123,11 @@ else()
     target_sources(curator-ray-api PRIVATE
         "${CURATOR_ROOT}/src/backends/partition.cc"
         "${CURATOR_ROOT}/src/backends/ray.cc"
+        "${CURATOR_ROOT}/src/backends/resumable_run.cc"
+        "${CURATOR_ROOT}/src/backends/slurm_array.cc"
+        "${CURATOR_ROOT}/src/utils/atomic_io.cc"
+        "${CURATOR_ROOT}/src/utils/checkpoint.cc"
+        "${CURATOR_ROOT}/src/utils/json_value.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/ray_actor_runtime.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/directory_queue.cc"
         ${CURATOR_RAY_LOOP_SOURCES})

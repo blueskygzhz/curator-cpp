@@ -15,6 +15,7 @@ add_library(curator STATIC
     src/backends/ray_package.cc
     src/backends/pipeline_spec.cc
     src/backends/rendezvous.cc
+    src/backends/resumable_run.cc
     src/backends/ray_actor_pool/executor.cc
     src/backends/ray_actor_pool/utils.cc
     src/backends/ray_data/diagnostics.cc
@@ -79,11 +80,15 @@ add_library(curator STATIC
     src/third_party/cosmos_xenna/scheduling/resources.cc
     src/third_party/cosmos_xenna/utils/approx.cc
     src/tasks/video.cc
+    src/utils/atomic_io.cc
+    src/utils/checkpoint.cc
     src/utils/column_utils.cc
     src/utils/decoder_utils.cc
     src/utils/file_utils.cc
     src/utils/grouping.cc
     src/utils/hash_utils.cc
+    src/utils/json_value.cc
+    src/utils/split_large_files.cc
     src/utils/prompts.cc
     src/utils/writer_utils.cc)
 add_library(curator::curator ALIAS curator)
@@ -162,6 +167,15 @@ if(BUILD_TESTING)
     target_include_directories(curator-ray-cluster-nodes-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ray_api")
     target_link_libraries(curator-ray-cluster-nodes-tests PRIVATE curator::curator)
     add_test(NAME curator.ray_cluster_nodes COMMAND curator-ray-cluster-nodes-tests)
+    add_executable(curator-checkpoint-tests tests/checkpoint_test.cc)
+    target_link_libraries(curator-checkpoint-tests PRIVATE curator::curator)
+    target_include_directories(curator-checkpoint-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME curator.checkpoint COMMAND curator-checkpoint-tests)
+    add_executable(curator-split-large-files-tests tests/split_large_files_test.cc)
+    target_link_libraries(curator-split-large-files-tests PRIVATE curator::curator)
+    target_include_directories(curator-split-large-files-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME curator.split_large_files COMMAND curator-split-large-files-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/split_jsonl_golden.txt")
     add_executable(curator-stage-registry-tests tests/stage_registry_test.cc)
     target_link_libraries(curator-stage-registry-tests PRIVATE curator::curator)
     add_test(NAME curator.stage_registry COMMAND curator-stage-registry-tests)

@@ -242,6 +242,26 @@ Python 进程内对象，C++ 驱动无法等价复刻，因此驱动用**两个�
   移动，每个文件在一次运行中只投放一次。
 - **无限运行**：SERVING 没有输入耗尽的结束条件；没有 STOP 时驱动一直运行，直到被外部停止。
 
+### checkpoint / 续跑（`--checkpoint-path`）
+
+对齐上游 `Pipeline.run(checkpoint_path=...)` 的续跑机制（文件/JSON 兼容层，不引入 lmdb）：
+
+- 每个输入分区是一个 **source 分区**，id 为 `get_deterministic_hash(排序后的文件路径)`（上游 `FileGroupTask.get_deterministic_id`）；记录在
+  `<checkpoint_path>/.nemo_curator_metadata/<hostname>-<pid>.json`（`{"completed_sources": [...]}`），启动时取该目录所有 `*.json` 的并集。
+- 重跑时已完成的分区在运行前跳过，只运行未完成的分区；全部已完成时报错 `No tasks to process, can't continue`（与上游执行器一致）。
+- 阶段可通过 `is_resumable=false` 拒绝 checkpoint 运行（错误信息同上游 `Pipeline.run`）。`ExactDuplicates`（去重，跨所有分区汇合）设为不可续跑，与上游去重 shuffle 阶段一致，带 `--checkpoint-path` 运行会直接报错。
+- 成功运行且 `SLURM_ARRAY_*` 启用时，写入 `run.json` 与 completion manifest（`.nemo_curator_metadata/.slurm_array_completion/`，格式逐字节同上游）；存在 `FailedTask` manifest 时不标记完成。
+- failed-task 标记目录按上游命名（`.failed_tasks/local_attempt_<uuid>` 或 Slurm `slurm_job_<id>/array_task_<n>/restart_<n>/shard_<n>`）。
+
+```sh
+./build-rayapi/curator-ray-api --input-dir /data/in --output-dir /data/out \
+    --pipeline pipeline.json --checkpoint-path /data/ckpt --cluster-cpus 8
+```
+
+分区的输出与完成记录：每个分区的最终输出先写入 `<output_dir>/.parts/<source_id>.jsonl`（原子写入），写完后才把该分区记入 checkpoint 的 `completed_sources`。流式（STREAMING）执行时，每个分区（即一个批次）的样本全部离开流水线后即在该轮结束时按分区回调记录（不等整次运行结束），因此中途崩溃时已完成的分区保留、未完成的分区重跑。`<output_dir>/part-00000.jsonl` 是全部分区 `.parts` 文件按输入顺序的拼接，续跑时仍包含之前完成的分区的结果。若某个分区已记为完成但其 `.parts` 文件缺失，驱动以退出码 2 报错，要求恢复该文件或从 checkpoint 中移除该分区。
+
+已知差异：上游按 Task 的 source 计数器（`+1` source / `-1` sink，支持 fan-out、None/FailedTask 等）逐批持久化；这里以输入分区为 source 粒度。BATCH 执行模式（阶段依次运行）没有流内回调，分区的完成记录只在整次运行结束后统一写入，因此 BATCH 下中途崩溃时没有分区被记为完成，全部分区重做。阶段若在某批上失败，该分区不记为完成并在运行结束时报告，保持待处理。checkpoint 文件使用 JSON 而非 upstream 的每 writer LMDB `.mdb`，两者不能互读。
+
 ## 功能覆盖
 
 ### 过滤器（对齐上游 28/35 个 `DocumentFilter`）
@@ -328,7 +348,7 @@ Python 进程内对象，C++ 驱动无法等价复刻，因此驱动用**两个�
 | `backends/base.py` 纯逻辑 | 已移植 | `BaseStageAdapter` 的 `_post_process_task_ids`（确定性 task_id 派生）与 `_apply_resumability_counters`（opt-in resumability 计数），`NodeInfo`/`WorkerMetadata`/`BaseExecutor` 接口（`include/curator/backends/base.h`）；`process_batch` 编排（StageTimer、`record_failed_tasks`、perf 统计）属执行框架，不移植 |
 | `backends/utils.py` 纯逻辑 | 已移植 | `merge_executor_configs`（递归深合并，JSON 对象以 raw-fragment map 表示）、`warn_on_env_var_override`/`overridden_env_vars`、`RayStageSpecKeys` 常量、`get_configured_actor_pool_sizing_keys`、`validate_num_workers_per_node`、`get_num_workers_for_nodes`、`ProcessingStage._validate_worker_sizing`（自由函数形式）（`include/curator/backends/utils.h`）；依赖 Ray 资源查询的函数不移植 |
 | `backends/slurm_array.py` 纯逻辑 | 已移植 | `SlurmArrayConfig.from_env`（`_get_int_env_var` 复刻 Python `int()`：PEP 515 下划线、空白、符号）、`resolve_slurm_array_config`（校验 + 越界告警文本）、`configure_slurm_array_source_filtering`、`is_slurm_array_driver_process`、`slurm_array_shard_for_task`、`filter_slurm_array_source_tasks`、`format_slurm_array_indices`、`SlurmArrayRetryPlan`/`SlurmArrayRetrySubmission`/`build_slurm_array_retry_submissions`（`include/curator/backends/slurm_array.h`） |
-| `backends/slurm_array.py` completion manifest I/O | 不移植 | `build_slurm_array_completion_manifest`/`find_slurm_array_retries` 依赖 `utils/retry_manifest`+`atomic_io` 的 checkpoint 文件格式 |
+| `backends/slurm_array.py` completion manifest I/O | 已移植 | `build_slurm_array_completion_manifest`/`find_slurm_array_retries`、`run.json` 校验（`src/utils/checkpoint.cc`）；格式同上游 JSON，文件位置 `.nemo_curator_metadata/.slurm_array_completion/` |
 | `backends/ray_actor_pool/utils.py` 纯逻辑 | 已移植 | `NoResourcesAvailableError`、`available_actor_pool_resources`、`update_resource_baseline`、`calculate_optimal_actors_for_resources`（CPU/GPU 约束、num_workers/num_workers_per_node 上限截断告警、batch 数估计；可用量快照与节点数由调用方提供）（`include/curator/backends/ray_actor_pool/utils.h`）；查询 Ray 集群与 `time.sleep` 等待循环的函数不移植 |
 | `backends/ray_actor_pool/executor.py` 纯逻辑 | 已移植 | `_parse_runtime_env`、`_get_actor_options`、`_get_stage_spec`（use_task_weights 非 RAFT 校验）、`_generate_task_batches`（加权 LPT 贪心复刻稳定降序排序与 (weight, len) argmin；非加权路径复刻 `numpy.array_split` 切分、空批丢弃与 numpy 错误消息）（`include/curator/backends/ray_actor_pool/executor.h`，以任务下标代替 Task 对象）；`RayActorPoolExecutor` 类不移植 |
 | `backends/ray_data/utils.py` | 已移植 | `get_actor_compute_strategy_for_stage`（含 ray 2.57.0 `ActorPoolStrategy` 构造期校验的逐消息复刻，含 `str(ValueError(...))` 元组渲染）、`is_actor_stage`（`include/curator/backends/ray_data/utils.h`） |
@@ -412,7 +432,8 @@ raft ray_comms 与 xenna executor/adapter 的全部移植函数）。
 | `tasks/file_group.py` | 已移植 | `FileGroupTask.get_deterministic_id`（排序路径的确定性哈希，`include/curator/tasks/file_group.h`） |
 | `tasks/lance.py` | 已移植 | `LanceReadTask.get_deterministic_id`（`[path, str(version), *map(str, ids)]` 哈希） |
 | `tasks/ocr.py` | 部分移植 | `OCRDenseItem.from_dict`/`join`（bbox 缺省 [0,0,0,0]、假值文本归 ""、join 空输入 valid=False、bbox 并集）；OCRData 容器（ImageTaskData 子类）不移植 |
-| `utils/` 其余（atomic_io、client_utils、gpu_utils、hf_download_utils、lance、merge_file_prefixes、nvcodec_utils、operation_utils、performance_utils、ray_utils、resumability_*、retry_manifest、split_large_files、storage_utils、vllm_utils、windowing_utils） | 不移植 | fsspec/Ray/GPU/vLLM/torch 依赖、tempfile 上下文管理器、视频编解码、Megatron 索引写盘与 numpy memmap |
+| `utils/split_large_files.py` jsonl 切分 | 已移植 | `split_jsonl_file_by_size`（`src/utils/split_large_files.cc`）：与上游逐字节一致（分片名 `<名>_<序号>.jsonl`、超长单行单独成片、末尾无换行、CRLF、多字节字符、空文件），用上游生成的 `tests/fixtures/split_jsonl_golden.txt` 比对（`curator.split_large_files`）。parquet 切分与远程存储不移植。 |
+| `utils/` 其余（atomic_io、client_utils、gpu_utils、hf_download_utils、lance、merge_file_prefixes、nvcodec_utils、operation_utils、performance_utils、ray_utils、retry_manifest、storage_utils、vllm_utils、windowing_utils） | 部分移植 | `atomic_io`（`write_json_atomically`/`write_json_atomically_if_absent`/`fsync_directory`）、`retry_manifest`（`CompletionManifest`/`read_completion_manifests`）、`resumability_actor`（文件/JSON 兼容层 `ResumabilityState`）已移植到 `src/utils/checkpoint.cc`；`resumability_client` 的 Ray actor 调用不移植；其余仍不移植（fsspec/Ray/GPU/vLLM/torch 依赖） |
 | `models/` 全部 | 不移植 | 模型推理封装（ASR/TTS/CLIP/NSFW/aesthetic/transnetv2/vLLM/omni 等），`prompt_formatter.py` 依赖 torch+transformers |
 | `tasks/audio_task.py` | 不移植 | `_AttrDict` 属性字典是 Python 运行时习惯用法（C++ 直接以 map 访问），AudioTask 属 Task 容器层 |
 | `metrics/utils.py`、`config/run.py`、`pipeline/*`、`core/` 其余 | 不移植 | 安装下载子进程、hydra/omegaconf 配置、管道执行框架、推理服务框架 |
