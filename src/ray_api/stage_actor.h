@@ -52,9 +52,10 @@ public:
     std::string StatusOf(std::string output);
 
     // Fixed-arity variants for upstream-aligned calls: N upstream outputs, each one "OK\n<jsonl>",
-    // "ERR\n<msg>" or "ERRRESTART\n<msg>", arrive as N top-level ObjectRef arguments. A failed upstream
-    // output is passed through unchanged (it is the result of this call); otherwise the payloads are
-    // concatenated and processed as one batch. N is capped at kMaxBatchArity (C++ cannot take a
+    // "ERR\n<msg>" or "ERRRESTART\n<msg>", arrive as N top-level ObjectRef arguments. Each input task is
+    // processed separately (upstream's default process_batch maps process() over the input tasks): a single
+    // input returns "OK\n<payload>"; N > 1 returns "OKM\n<count>\n<len>\n<payload>..." with one framed output
+    // per input, or a failure marker for the whole call. N is capped at kMaxBatchArity (C++ cannot take a
     // variable-length list of refs; see the near-alignment notes).
     std::string ProcessBatch2(std::string a1, std::string a2);
     std::string ProcessBatch3(std::string a1, std::string a2, std::string a3);
@@ -66,7 +67,30 @@ public:
                               std::string a6, std::string a7);
     std::string ProcessBatch8(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
                               std::string a6, std::string a7, std::string a8);
-    static constexpr int kMaxBatchArity = 8;
+    std::string ProcessBatch9(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                              std::string a6, std::string a7, std::string a8, std::string a9);
+    std::string ProcessBatch10(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10);
+    std::string ProcessBatch11(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11);
+    std::string ProcessBatch12(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11, std::string a12);
+    std::string ProcessBatch13(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11, std::string a12, std::string a13);
+    std::string ProcessBatch14(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11, std::string a12, std::string a13, std::string a14);
+    std::string ProcessBatch15(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11, std::string a12, std::string a13, std::string a14, std::string a15);
+    std::string ProcessBatch16(std::string a1, std::string a2, std::string a3, std::string a4, std::string a5,
+                               std::string a6, std::string a7, std::string a8, std::string a9, std::string a10,
+                               std::string a11, std::string a12, std::string a13, std::string a14, std::string a15,
+                               std::string a16);
+    static constexpr int kMaxBatchArity = 16;
 
 private:
     // The shared body of the fixed-arity variants: pass-through of failures, otherwise one batch.

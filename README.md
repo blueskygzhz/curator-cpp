@@ -262,6 +262,9 @@ Python 进程内对象，C++ 驱动无法等价复刻，因此驱动用**两个�
 
 已知差异：上游按 Task 的 source 计数器（`+1` source / `-1` sink，支持 fan-out、None/FailedTask 等）逐批持久化；这里以输入分区为 source 粒度。BATCH 执行模式（阶段依次运行）没有流内回调，分区的完成记录只在整次运行结束后统一写入，因此 BATCH 下中途崩溃时没有分区被记为完成，全部分区重做。阶段若在某批上失败，该分区不记为完成并在运行结束时报告，保持待处理。checkpoint 文件使用 JSON 而非 upstream 的每 writer LMDB `.mdb`，两者不能互读。
 
+- **pools 执行器**：`--executor pools` 同样支持 `--checkpoint-path`。与 loop 相同，每个分区先写 `.parts/<source_id>.jsonl` 再记为完成；阶段输出按分区追踪，全部子批次结束（含全部记录被过滤的分区）才回调完成。
+- **loop 的 `batch_size` 语义**：`batch_size` 是每次 stage 调用取的上游**任务样本数**（与上游 `stage_batch_size` 一致），不是记录数。一次调用取多个样本时，每个输入任务分别执行 `process_data`（对齐上游默认 `process_batch` 的 1:1 语义），每个输出保留自己输入的 key 与 source 归属，不会合并成一个批次或归到第一个分区。C++ Ray API 的调用参数是定长的，单个调用最多 16 个输入引用（`kMaxBatchArity`）。
+
 ## 功能覆盖
 
 ### 过滤器（对齐上游 28/35 个 `DocumentFilter`）

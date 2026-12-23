@@ -31,6 +31,8 @@
 //
 // Samples: the loop's references stand for JSONL texts (samples). Each sample has a key (a vector of
 // indices) that orders it in the run: input partition i has key {i}; output chunk j of sample k has key k + {j}.
+// A call with N > 1 input tasks processes each task separately and each output keeps its own input's key
+// (input_keys[i] + {0}), matching upstream's default process_batch (one output task per input task).
 // Sorting the last stage's outputs by key gives the input order whatever order the actors finish in.
 //
 // Placement and GPUs, against upstream actor_pool.py 659-740:
@@ -200,7 +202,13 @@ private:
         std::string worker_id;
         // The input refs, kept until the call finishes so the same refs can be resubmitted (upstream requeue).
         std::vector<ray::ObjectRef<std::string>> input_refs;
+        // Key of the call's single output (N = 1) or of each input's output (N > 1: one per input task,
+        // as upstream's default process_batch maps process() over the input tasks).
         std::vector<std::size_t> key;
+        // Ordering key of each input sample, parallel to input_refs.
+        std::vector<std::vector<std::size_t>> input_keys;
+        // Per-input outputs of an N > 1 call ("OKM\n" framing), in input order.
+        std::vector<std::string> multi_outputs;
         ray::ObjectRef<std::string> ref;
         // Small status of ref, read on the producer actor (StageActor::StatusOf): "OK\n" / "ERR\n..." /
         // "ERRRESTART\n...". The driver never Gets the payload of an intermediate output.
@@ -246,7 +254,8 @@ private:
                                        const std::map<std::string, std::string>& env_vars, const std::string& node);
     void replace_actor(const std::string& worker_id);
     ObjectHandle submit_chunk(Task* task, const std::string& worker_id, std::size_t stage,
-                              std::vector<ray::ObjectRef<std::string>> input_refs, std::vector<std::size_t> key);
+                              std::vector<ray::ObjectRef<std::string>> input_refs, std::vector<std::size_t> key,
+                              std::vector<std::vector<std::size_t>> input_keys = {});
     // Issues the ProcessBatchN (or Init) call of a Call on the current generation of its worker.
     void issue_call(Call& call);
     void refresh(const std::vector<ObjectHandle>& call_handles);

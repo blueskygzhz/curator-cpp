@@ -319,6 +319,7 @@ constexpr int kMaxActorRetries = 2;
 struct InFlight {
     std::size_t seq;
     std::size_t slot;
+    std::size_t partition;
     ray::ObjectRef<std::string> ref;
     // Copy of the batch, kept so it can be resubmitted if its actor dies.
     std::string text;
@@ -344,18 +345,23 @@ struct StageRun {
     bool has_started = false;
     std::chrono::steady_clock::time_point started_at;
     std::chrono::steady_clock::time_point finished_at;
-    std::deque<std::pair<std::size_t, std::string>> pending;
+    // (seq, partition index, sub-batch text)
+    std::deque<std::tuple<std::size_t, std::size_t, std::string>> pending;
     std::deque<InFlight> in_flight;
     std::map<std::size_t, int> retries;
     std::vector<bool> actor_lost;
-    std::map<std::size_t, std::string> done;
-    std::vector<std::string> barrier_input;
+    std::map<std::size_t, std::pair<std::size_t, std::string>> done;
+    std::vector<std::pair<std::size_t, std::string>> barrier_input;
     std::size_t next_seq = 0;
     std::size_t next_emit = 0;
     long long failures = 0;
     bool input_closed = false;
     bool barrier_done = false;
     bool finished = false;
+    // Per-partition progress for the driver's completion callback: active sub-batches of each partition
+    // and whether any of its calls failed (ignore_failures).
+    std::vector<long long> partition_active;
+    std::vector<bool> partition_failed;
 };
 
 }  // namespace
@@ -395,9 +401,6 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         throw std::invalid_argument("execution_mode serving takes its inputs from a serving queue: use run_serving");
     }
     if (on_batch_done) {
-        if (options_.execution_path != RayExecutionPath::kStreamingLoop) {
-            throw std::invalid_argument("per-batch completion needs the loop executor (--executor loop)");
-        }
         for (const StagePlan& plan : plans) {
             if (plan.barrier) {
                 throw std::invalid_argument(plan.name + " is a barrier stage: its output is not attributable to one "
@@ -537,28 +540,45 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         }
     };
 
-    // An item arriving at stage s: counted as one input batch, split into sub-batches for an actor
-    // stage, or kept whole for the barrier.
-    const auto accept = [&](std::size_t s, const std::string& item) {
+    // Per-partition progress for the driver's completion callback (on_batch_done): a partition is
+    // reported once none of its sub-batches is left in any stage, with its final outputs in order.
+    std::vector<long long> partition_active(partitions.size(), 0);
+    std::vector<bool> partition_failed(partitions.size(), false);
+    std::vector<std::vector<std::string>> partition_outputs(partitions.size());
+    std::vector<bool> partition_reported(partitions.size(), false);
+
+    // An item arriving at stage s for `partition`: counted as one input batch, split into sub-batches
+    // for an actor stage, or kept whole for the barrier.
+    const auto accept = [&](std::size_t s, const std::string& item, std::size_t partition) {
         StageRun& run = runs[s];
         run.stats.batches_in += 1;
         run.stats.records_in += count_jsonl_records(item);
         if (run.barrier) {
-            run.barrier_input.push_back(item);
+            run.barrier_input.emplace_back(partition, item);
+            partition_active[partition] += 1;
             return;
         }
         for (auto& sub : split_jsonl_batches(item, run.plan.batch_size)) {
-            run.pending.emplace_back(run.next_seq++, std::move(sub));
+            run.pending.emplace_back(run.next_seq++, partition, std::move(sub));
+            partition_active[partition] += 1;
         }
     };
 
-    // One output of stage s, in sequence order: counted for the stage, then passed downstream.
-    const auto deliver = [&](std::size_t s, std::string text) {
+    // One output of stage s, in sequence order: counted for the stage, then passed downstream. The
+    // stage s sub-batch that produced it is consumed here.
+    const auto deliver = [&](std::size_t s, std::size_t partition, std::string text) {
         StageRun& run = runs[s];
         run.stats.batches_out += 1;
         run.stats.records_out += count_jsonl_records(text);
+        partition_active[partition] -= 1;
         if (s + 1 < runs.size()) {
-            accept(s + 1, text);
+            accept(s + 1, text, partition);
+        } else if (on_batch_done) {
+            partition_outputs[partition].push_back(std::move(text));
+            if (partition_active[partition] == 0 && !partition_reported[partition]) {
+                partition_reported[partition] = true;
+                on_batch_done(partition, partition_outputs[partition], !partition_failed[partition]);
+            }
         } else {
             final_outputs.push_back(std::move(text));
         }
@@ -572,10 +592,11 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             if (it == run.done.end()) {
                 break;
             }
-            std::string text = std::move(it->second);
+            const std::size_t partition = it->second.first;
+            std::string text = std::move(it->second.second);
             run.done.erase(it);
             ++run.next_emit;
-            deliver(s, std::move(text));
+            deliver(s, partition, std::move(text));
         }
     };
 
@@ -610,13 +631,14 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
                       << " lost its actor (" << reason << "), resubmitting (attempt " << used + 2
                       << ")\n";
-            run.pending.emplace_front(item.seq, item.text);
+            run.pending.emplace_front(item.seq, item.partition, item.text);
             return;
         }
         ++run.failures;
         std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
                   << " lost its actor (" << reason << ") with no retries left\n";
-        run.done[item.seq] = std::string();
+        partition_failed[item.partition] = true;
+        run.done[item.seq] = std::make_pair(item.partition, std::string());
     };
 
     const auto resolve = [&](std::size_t s, InFlight& item) {
@@ -639,20 +661,23 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
             // ignored failure and flag this actor's slot for replacement (cosmos_xenna's actor pool
             // deletes the worker group on this signal).
             ++run.failures;
+            partition_failed[item.partition] = true;
             std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
                       << " failed, restarting worker: " << result.substr(11) << "\n";
             run.restart_needed[item.slot] = true;
         } else if (has_prefix(result, "ERR\n")) {
             ++run.failures;
+            partition_failed[item.partition] = true;
             std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
                       << " failed: " << result.substr(4) << "\n";
         } else {
             ++run.failures;
+            partition_failed[item.partition] = true;
             std::cerr << "curator-ray-api: " << run.plan.name << " batch " << item.seq
                       << " returned an unexpected result (" << result.size()
                       << " bytes): " << result.substr(0, 200) << "\n";
         }
-        run.done[item.seq] = std::move(text);
+        run.done[item.seq] = std::make_pair(item.partition, std::move(text));
     };
 
     // Waits for every sub-batch of stage s, then replaces the actors flagged by ERRRESTART. Only this
@@ -698,13 +723,16 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
                 run.restart_needed.end()) {
                 drain(s);
             }
-            std::pair<std::size_t, std::string> item = std::move(run.pending.front());
+            std::tuple<std::size_t, std::size_t, std::string> item = std::move(run.pending.front());
             run.pending.pop_front();
-            const std::size_t slot = item.first % run.actors.size();
-            std::string copy = item.second;
+            const std::size_t seq = std::get<0>(item);
+            const std::size_t partition = std::get<1>(item);
+            const std::size_t slot = seq % run.actors.size();
+            std::string text = std::move(std::get<2>(item));
+            std::string copy = text;
             run.in_flight.push_back(InFlight{
-                item.first, slot,
-                run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(item.second)),
+                seq, slot, partition,
+                run.actors[slot].Task(&StageActor::ProcessBatch).Remote(std::move(text)),
                 std::move(copy)});
             if (!run.has_started) {
                 run.has_started = true;
@@ -720,9 +748,15 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         StageRun& run = runs[s];
         run.barrier_done = true;
         StageRunStats scratch;
-        const std::vector<std::string> out = run_barrier(run.plan, run.barrier_input, &scratch);
+        std::vector<std::string> texts;
+        texts.reserve(run.barrier_input.size());
+        const std::size_t partition = run.barrier_input.empty() ? 0 : run.barrier_input.front().first;
+        for (const auto& item : run.barrier_input) {
+            texts.push_back(item.second);
+        }
+        const std::vector<std::string> out = run_barrier(run.plan, texts, &scratch);
         run.barrier_input.clear();
-        deliver(s, out.front());
+        deliver(s, partition, out.front());
     };
 
     const auto finish_stage = [&](std::size_t s) {
@@ -793,8 +827,8 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
     };
 
     try {
-        for (const auto& batch : batches) {
-            accept(0, batch);
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            accept(0, batches[i], i);
         }
         runs[0].input_closed = true;
         while (true) {
@@ -842,6 +876,16 @@ std::vector<std::string> RayExecutor::run_pipeline(const std::vector<StagePlan>&
         throw;
     }
     kill_all();
+
+    if (on_batch_done) {
+        // A partition whose records were all filtered out has no final output; it is still reported.
+        for (std::size_t partition = 0; partition < partitions.size(); ++partition) {
+            if (!partition_reported[partition] && partition_active[partition] == 0) {
+                partition_reported[partition] = true;
+                on_batch_done(partition, partition_outputs[partition], !partition_failed[partition]);
+            }
+        }
+    }
 
     for (const StageRun& run : runs) {
         if (run.failures != 0 && !run.ignore_failures) {

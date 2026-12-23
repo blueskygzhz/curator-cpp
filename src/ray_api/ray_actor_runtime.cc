@@ -91,8 +91,8 @@ RayActorRuntime::ObjectHandle RayActorRuntime::new_handle() { return next_handle
 
 ObjectHandle RayActorRuntime::put_sample(std::vector<std::size_t> key, std::string text) {
     const ObjectHandle handle = new_handle();
-    // Inputs go into the object store once (upstream: the driver's ray.put of the input); the driver keeps
-    // only the ref, as it does for stage outputs.
+    // Serving inputs go into the object store when the input file is taken (the loop's partition inputs use
+    // register_input instead); the driver keeps only the ref, as it does for stage outputs.
     if (!key.empty()) {
         pending_by_root_[key.front()] += 1;
     }
@@ -355,12 +355,14 @@ void RayActorRuntime::get_setup(ObjectHandle setup_ref) {
 
 ObjectHandle RayActorRuntime::submit_chunk(Task* task, const std::string& worker_id, std::size_t stage,
                                            std::vector<ray::ObjectRef<std::string>> input_refs,
-                                           std::vector<std::size_t> key) {
+                                           std::vector<std::size_t> key,
+                                           std::vector<std::vector<std::size_t>> input_keys) {
     Actor& actor = actors_.at(worker_id);
     Call call;
     call.stage = stage;
     call.worker_id = worker_id;
     call.key = std::move(key);
+    call.input_keys = std::move(input_keys);
     call.generation = actor.generation;
     call.submitted_s = now();
     call.input_refs = std::move(input_refs);
@@ -412,6 +414,58 @@ void RayActorRuntime::issue_call(Call& call) {
                            .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
                                    call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7]);
             break;
+        case 9:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch9)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8]);
+            break;
+        case 10:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch10)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9]);
+            break;
+        case 11:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch11)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10]);
+            break;
+        case 12:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch12)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10], call.input_refs[11]);
+            break;
+        case 13:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch13)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10], call.input_refs[11],
+                                   call.input_refs[12]);
+            break;
+        case 14:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch14)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10], call.input_refs[11],
+                                   call.input_refs[12], call.input_refs[13]);
+            break;
+        case 15:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch15)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10], call.input_refs[11],
+                                   call.input_refs[12], call.input_refs[13], call.input_refs[14]);
+            break;
+        case 16:
+            call.ref = actor.handle.Task(&StageActor::ProcessBatch16)
+                           .Remote(call.input_refs[0], call.input_refs[1], call.input_refs[2], call.input_refs[3],
+                                   call.input_refs[4], call.input_refs[5], call.input_refs[6], call.input_refs[7],
+                                   call.input_refs[8], call.input_refs[9], call.input_refs[10], call.input_refs[11],
+                                   call.input_refs[12], call.input_refs[13], call.input_refs[14], call.input_refs[15]);
+            break;
         default:
             throw std::runtime_error(stages_[call.stage].pool_name + ": a call takes " + std::to_string(n) +
                                      " upstream refs, but the Ray C++ API supports at most " +
@@ -455,16 +509,20 @@ ObjectHandle RayActorRuntime::process_data(const std::string& worker_id,
         submit_chunk(&task, worker_id, stage, std::move(merged), std::vector<std::size_t>(1, 0));
     } else {
         // One call per task: the task's N upstream refs (N = the loop's stage_batch_size = plan.batch_size),
-        // passed by reference. The output key extends the first input's key by {0}, so the outputs of a
-        // stage keep the input order whatever order the actors finish in (as upstream, key k + {j}).
+        // passed by reference. A single input's output key extends its key by {0}. For N > 1 each input task is
+        // processed separately (upstream's default process_batch), so output j of input i keeps key
+        // input_keys[i] + {0}; the runtime records each output under its own input's key.
         std::vector<ray::ObjectRef<std::string>> input_refs;
         input_refs.reserve(data_refs.size());
+        std::vector<std::vector<std::size_t>> input_keys;
+        input_keys.reserve(data_refs.size());
         for (ObjectHandle ref : data_refs) {
             input_refs.push_back(samples_.at(ref).ref);
+            input_keys.push_back(samples_.at(ref).key);
         }
-        std::vector<std::size_t> key = samples_.at(data_refs.front()).key;
+        std::vector<std::size_t> key = input_keys.front();
         key.push_back(0);
-        submit_chunk(&task, worker_id, stage, std::move(input_refs), std::move(key));
+        submit_chunk(&task, worker_id, stage, std::move(input_refs), std::move(key), std::move(input_keys));
     }
     const ObjectHandle handle = new_handle();
     tasks_[handle] = std::move(task);
@@ -565,6 +623,51 @@ void RayActorRuntime::finish_call(ObjectHandle call_handle) {
     if (call.is_init) {
         // Init returns "" on success and the error message otherwise.
         call.result = text.empty() ? std::string() : "ERR\n" + text;
+        call.done = true;
+        return;
+    }
+    if (call.input_refs.size() > 1) {
+        // N > 1: the actor processed each input task separately and returns the per-task outputs framed
+        // ("OKM\n<count>\n<len>\n<payload>..."), or one failure marker for the whole call.
+        if (has_prefix(text, "OKM\n")) {
+            std::size_t pos = 4;
+            const std::size_t newline = text.find('\n', pos);
+            if (newline == std::string::npos) {
+                lose_call(call_handle, LossKind::kError, "malformed multi-output result");
+                return;
+            }
+            const std::size_t count = static_cast<std::size_t>(std::strtoull(text.substr(pos, newline - pos).c_str(),
+                                                                              nullptr, 10));
+            pos = newline + 1;
+            std::vector<std::string> payloads;
+            payloads.reserve(count);
+            bool malformed = false;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t length_end = text.find('\n', pos);
+                if (length_end == std::string::npos) {
+                    malformed = true;
+                    break;
+                }
+                const std::size_t length =
+                    static_cast<std::size_t>(std::strtoull(text.substr(pos, length_end - pos).c_str(), nullptr, 10));
+                pos = length_end + 1;
+                if (pos + length > text.size()) {
+                    malformed = true;
+                    break;
+                }
+                payloads.push_back(text.substr(pos, length));
+                pos += length;
+            }
+            if (malformed || payloads.size() != count) {
+                lose_call(call_handle, LossKind::kError, "malformed multi-output result");
+                return;
+            }
+            call.multi_outputs = std::move(payloads);
+            call.result = "OK\n";
+            call.done = true;
+            return;
+        }
+        call.result = text;
         call.done = true;
         return;
     }
@@ -693,6 +796,28 @@ TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
     for (ObjectHandle call_handle : task.calls) {
         const Call& call = calls_.at(call_handle);
         if (has_prefix(call.result, "OK\n")) {
+            if (!call.multi_outputs.empty()) {
+                // N > 1: one output per input task, each keeping its own input's ordering key and root.
+                for (std::size_t i = 0; i < call.multi_outputs.size() && i < call.input_keys.size(); ++i) {
+                    const std::string& payload = call.multi_outputs[i];
+                    if (payload.empty()) {
+                        // Filtered out (upstream NoneTask): no output sample, the input's slot is consumed.
+                        continue;
+                    }
+                    const ObjectHandle handle = new_handle();
+                    std::vector<std::size_t> key = call.input_keys[i];
+                    key.push_back(0);
+                    samples_[handle] = Sample{key, ray::Put(std::string("OK\n") + payload), nullptr};
+                    if (stage + 1 < stages_.size()) {
+                        pending_by_root_[key.front()] += 1;
+                    } else {
+                        outputs_by_root_[key.front()].push_back(handle);
+                    }
+                    result.out_data.push_back(handle);
+                }
+                counters_[stage].outputs += 1;
+                continue;
+            }
             // StatusOf reports "OK\n<payload size>"; the payload itself stays in the object store, and the
             // sample is the call's output ref. An empty output carries no records and no columns, as in the
             // actor-pool path, so it produces no sample.
@@ -715,6 +840,11 @@ TaskResult RayActorRuntime::get_result(ObjectHandle dynamic_ref) {
                 throw std::runtime_error(spec.pool_name + ": batch failed: " + message);
             }
             failed_roots_.insert(call.key.front());
+            for (const auto& input_key : call.input_keys) {
+                if (!input_key.empty()) {
+                    failed_roots_.insert(input_key.front());
+                }
+            }
             counters_[stage].failures += 1;
             std::cerr << "curator-ray-api: " << spec.pool_name << " batch failed"
                       << (is_restart ? ", restarting worker" : "") << ": " << message << "\n";

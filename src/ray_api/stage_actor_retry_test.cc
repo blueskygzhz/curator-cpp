@@ -140,6 +140,19 @@ void test_run_retry_exhausted_ignore_failures_no_restart() {
           "ignore_failures without reset_workers_on_failure must stay a plain ERR, got: " + result);
 }
 
+// A call with N > 1 upstream tasks processes each task separately (upstream's default
+// process_batch maps process() over the input tasks) and returns the per-task outputs framed.
+void test_multi_input_returns_one_output_per_task() {
+    std::unique_ptr<StageActor> actor(StageActor::FactoryCreate(
+        "FlakyStage", "{}", retry_config(1, 1, false, false)));
+    const std::string result = actor->ProcessBatch2(
+        "OK\n{\"text\":\"a\"}\n", "OK\n{\"text\":\"b\"}\n");
+    check(starts_with(result, "OKM\n2\n"),
+          "two inputs must produce two framed outputs, got: " + result);
+    check(contains(result, "{\"text\":\"a\"}") && contains(result, "{\"text\":\"b\"}"),
+          "each input task keeps its own output, got: " + result);
+}
+
 }  // namespace
 
 int main() {
@@ -151,6 +164,7 @@ int main() {
         test_run_retry_exhausted_without_ignore_failures();
         test_run_retry_exhausted_with_restart();
         test_run_retry_exhausted_ignore_failures_no_restart();
+        test_multi_input_returns_one_output_per_task();
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";
         return 1;

@@ -217,23 +217,35 @@ std::string StageActor::ProcessUpstreamOutputs(const std::vector<std::string>& o
             return output;
         }
     }
-    // Concatenate the payloads ("OK\n" stripped), one JSONL record per line.
-    std::string joined;
+    // Upstream's default process_batch runs process() on each input task separately (1:1), so a call
+    // with N input tasks produces N output tasks, each keeping its own identity and source. A single
+    // input keeps the plain "OK\n<payload>" form (zero-copy through the call's own ref).
+    if (outputs.size() == 1) {
+        return ProcessBatch(outputs[0]);
+    }
+    std::vector<std::string> payloads;
+    payloads.reserve(outputs.size());
     for (const std::string& output : outputs) {
-        std::string payload = strip_status_prefix(output);
+        const std::string payload = strip_status_prefix(output);
         if (payload.empty()) {
+            // An empty upstream output carries no records: nothing to process, keep the slot aligned.
+            payloads.push_back(std::string());
             continue;
         }
-        joined += payload;
-        if (joined.back() != '\n') {
-            joined.push_back('\n');
+        const std::string result = ProcessBatch(payload);
+        if (has_failure_prefix(result)) {
+            // A stage failure fails the whole call (upstream process_batch does not catch per task).
+            return result;
         }
+        payloads.push_back(strip_status_prefix(result));
     }
-    if (joined.empty()) {
-        // An empty upstream output carries no records (as in the actor-pool path): nothing to process.
-        return "OK\n";
+    std::string framed = "OKM\n" + std::to_string(payloads.size()) + "\n";
+    for (const std::string& payload : payloads) {
+        framed += std::to_string(payload.size());
+        framed += "\n";
+        framed += payload;
     }
-    return ProcessBatch(std::move(joined));
+    return framed;
 }
 
 std::string StageActor::ProcessBatch2(std::string a1, std::string a2) {
@@ -269,6 +281,71 @@ std::string StageActor::ProcessBatch8(std::string a1, std::string a2, std::strin
                                       std::string a5, std::string a6, std::string a7, std::string a8) {
     return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
                                    std::move(a6), std::move(a7), std::move(a8)});
+}
+
+std::string StageActor::ProcessBatch9(std::string a1, std::string a2, std::string a3, std::string a4,
+                                      std::string a5, std::string a6, std::string a7, std::string a8, std::string a9) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9)});
+}
+
+std::string StageActor::ProcessBatch10(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10)});
+}
+
+std::string StageActor::ProcessBatch11(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11)});
+}
+
+std::string StageActor::ProcessBatch12(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11, std::string a12) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11), std::move(a12)});
+}
+
+std::string StageActor::ProcessBatch13(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11, std::string a12, std::string a13) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11), std::move(a12), std::move(a13)});
+}
+
+std::string StageActor::ProcessBatch14(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11, std::string a12, std::string a13,
+                                       std::string a14) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11), std::move(a12), std::move(a13), std::move(a14)});
+}
+
+std::string StageActor::ProcessBatch15(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11, std::string a12, std::string a13,
+                                       std::string a14, std::string a15) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11), std::move(a12), std::move(a13), std::move(a14), std::move(a15)});
+}
+
+std::string StageActor::ProcessBatch16(std::string a1, std::string a2, std::string a3, std::string a4,
+                                       std::string a5, std::string a6, std::string a7, std::string a8, std::string a9,
+                                       std::string a10, std::string a11, std::string a12, std::string a13,
+                                       std::string a14, std::string a15, std::string a16) {
+    return ProcessUpstreamOutputs({std::move(a1), std::move(a2), std::move(a3), std::move(a4), std::move(a5),
+                                   std::move(a6), std::move(a7), std::move(a8), std::move(a9), std::move(a10),
+                                   std::move(a11), std::move(a12), std::move(a13), std::move(a14), std::move(a15),
+                                   std::move(a16)});
 }
 
 namespace {
@@ -315,4 +392,7 @@ RAY_REMOTE(PickRendezvousPort);
 RAY_REMOTE(StageActor::FactoryCreate, &StageActor::Init, &StageActor::ProcessBatch,
            &StageActor::StatusOf, &StageActor::ProcessBatch2, &StageActor::ProcessBatch3,
            &StageActor::ProcessBatch4, &StageActor::ProcessBatch5, &StageActor::ProcessBatch6,
-           &StageActor::ProcessBatch7, &StageActor::ProcessBatch8);
+           &StageActor::ProcessBatch7, &StageActor::ProcessBatch8, &StageActor::ProcessBatch9,
+           &StageActor::ProcessBatch10, &StageActor::ProcessBatch11, &StageActor::ProcessBatch12,
+           &StageActor::ProcessBatch13, &StageActor::ProcessBatch14, &StageActor::ProcessBatch15,
+           &StageActor::ProcessBatch16);
